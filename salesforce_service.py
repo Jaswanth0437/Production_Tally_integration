@@ -64,8 +64,6 @@ from config import (
     PRODUCT_INFO_FIELD,
     PRODUCT_LAMINATION_THICKNESS_FIELD,
     QUOTE_DISCOUNT_FIELD,
-    QUOTE_PRICE_PER_KG_FIELD,
-    TALLY_RATE_PER_KG_FAMILIES,
     QUOTE_OBJECT,
     QUOTE_OPPORTUNITY_FIELD,
     STOCK_PRODUCT_INFO_FIELD,
@@ -1091,72 +1089,10 @@ def get_dispatch(dispatch_id):
     return None
 
 
-def get_quote_price_per_kg(opportunity_id):
-
-    """Price Per Kg of the opportunity's latest quote (a Salesforce formula field:
-    ROUND(Sub_Total__c / Total_Kgs__c, 0)). Returns 0.0 when there is none."""
-
-    if not opportunity_id:
-        return 0.0
-
-    query = f"""
-    SELECT {QUOTE_PRICE_PER_KG_FIELD}
-    FROM {QUOTE_OBJECT}
-    WHERE {QUOTE_OPPORTUNITY_FIELD} = '{opportunity_id}'
-    ORDER BY CreatedDate DESC
-    LIMIT 1
-    """
-
-    try:
-        records = _run_query(query)
-    except ValueError:
-        return 0.0
-
-    if not records:
-        return 0.0
-
-    try:
-        return float(records[0].get(QUOTE_PRICE_PER_KG_FIELD) or 0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _attach_rate_per_kg(line_items, opportunity_id):
-
-    """Tag lines of the configured families (UPVC) with the quote's Price Per Kg,
-    so the voucher shows "Rate per Kgs" for them. Other families are untouched."""
-
-    families = {str(f).strip().upper() for f in (TALLY_RATE_PER_KG_FAMILIES or ())}
-    if not families or not line_items:
-        return line_items
-
-    if not any(str(i.get("name") or "").strip().upper() in families for i in line_items):
-        return line_items
-
-    price_per_kg = get_quote_price_per_kg(opportunity_id)
-    if price_per_kg <= 0:
-        return line_items
-
-    return [
-        {**i, "rate_per_kg": price_per_kg}
-        if str(i.get("name") or "").strip().upper() in families
-        else i
-        for i in line_items
-    ]
-
-
 def get_dispatch_line_items(dispatch_id, dispatch=None):
 
     if dispatch is None:
         dispatch = get_dispatch(dispatch_id)
-
-    line_items = _get_dispatch_line_items(dispatch_id, dispatch)
-    return _attach_rate_per_kg(
-        line_items, (dispatch or {}).get(DISPATCH_OPPORTUNITY_FIELD)
-    )
-
-
-def _get_dispatch_line_items(dispatch_id, dispatch):
 
     product_family = _get_opportunity_product_family(dispatch)
 

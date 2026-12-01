@@ -78,13 +78,6 @@ TALLY_CONSIGNOR_ADDRESS_BY_TYPE = {
     },
 }
 
-# Product families billed with "Rate per Kgs" on the voucher stock lines. The rate
-# is the Quote's Price Per Kg (already net of the quote discount), so no separate
-# Disc % is shown on these lines. The line quantity and amount are unchanged.
-# Tally needs "Kgs" as an alternate unit on these stock items.
-TALLY_RATE_PER_KG_FAMILIES = ("UPVC",)
-TALLY_KG_UNIT_NAME = "Kgs"
-
 TRACK_DISPATCH_IN_SALESFORCE = True
 
 TALLY_DEFAULT_HSN_CODE = "32642000"
@@ -160,7 +153,6 @@ OPPORTUNITY_PRODUCT_FAMILY_FIELD = "Product_Family__c"
 QUOTE_OBJECT = "Quote__c"
 QUOTE_OPPORTUNITY_FIELD = "Opportunity__c"
 QUOTE_DISCOUNT_FIELD = "Discount__c"
-QUOTE_PRICE_PER_KG_FIELD = "Price_Per_Kg__c"   # formula: ROUND(Sub_Total__c / Total_Kgs__c, 0)
 
 ORDER_MANAGE_OBJECT = "Order_Manage__c"
 ORDER_MANAGE_OPPORTUNITY_FIELD = "Opportunity__c"

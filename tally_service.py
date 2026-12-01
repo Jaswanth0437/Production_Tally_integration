@@ -13,7 +13,6 @@ from config import (
     TALLY_COMPANY_NAME,
     TALLY_COMPANY_STATE,
     TALLY_CONSIGNOR_ADDRESS_BY_TYPE,
-    TALLY_KG_UNIT_NAME,
     TALLY_DEFAULT_CONSIGNOR_ADDRESS_TYPE,
     TALLY_DEFAULT_HSN_CODE,
     TALLY_EDU_DATE_RULE,
@@ -490,16 +489,6 @@ def _tally_rate(rate):
     return f"{float(rate):.2f}/{TALLY_UNIT_NAME}"
 
 
-def _tally_item_rate(item):
-
-    # UPVC (see TALLY_RATE_PER_KG_FAMILIES): "Rate per Kgs" = the quote's Price
-    # Per Kg. Everything else keeps its normal rate per Nos.
-    rate_per_kg = float(item.get("rate_per_kg") or 0)
-    if rate_per_kg > 0:
-        return f"{rate_per_kg:.2f}/{TALLY_KG_UNIT_NAME}"
-    return _tally_rate(item["unit_price"])
-
-
 def _is_intra_state_sale(bill_to):
 
     buyer_state = str((bill_to or {}).get("state") or "").strip().lower()
@@ -624,10 +613,6 @@ def _tally_amount(value):
 
 
 def _tally_discount_tag(item):
-    # The quote's Price Per Kg is already net of the discount, so a rate-per-kg
-    # line shows no separate Disc %. Its amount is unchanged.
-    if float(item.get("rate_per_kg") or 0) > 0:
-        return ""
     discount_percent = item.get("discount_percent")
     if not discount_percent:
         return ""
@@ -687,8 +672,6 @@ def _normalize_line_item(line_item):
             "unit_price": line_item["unit_price"],
             "total_price": line_item["total_price"],
         }
-        if line_item.get("rate_per_kg"):
-            normalized["rate_per_kg"] = line_item["rate_per_kg"]
 
     # Keep Part No → Tally Name resolution through voucher XML build
     for key in ("tally_stock_name", "tally_part_no"):
@@ -1316,7 +1299,7 @@ def _build_line_inventory_xml(
         return f"""<ALLINVENTORYENTRIES.LIST>
 <STOCKITEMNAME>{stock_name}</STOCKITEMNAME>
 <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-{description_tags}<RATE>{_tally_item_rate(item)}</RATE>
+{description_tags}<RATE>{_tally_rate(item["unit_price"])}</RATE>
 {discount_tag}<AMOUNT>{amount}</AMOUNT>
 <ACTUALQTY>{qty}</ACTUALQTY>
 <BILLEDQTY>{qty}</BILLEDQTY>
@@ -1328,7 +1311,7 @@ def _build_line_inventory_xml(
     return f"""<INVENTORYALLOCATIONS.LIST>
 <STOCKITEMNAME>{stock_name}</STOCKITEMNAME>
 <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-{description_tags}<RATE>{_tally_item_rate(item)}</RATE>
+{description_tags}<RATE>{_tally_rate(item["unit_price"])}</RATE>
 {discount_tag}<AMOUNT>{amount}</AMOUNT>
 <ACTUALQTY>{qty}</ACTUALQTY>
 <BILLEDQTY>{qty}</BILLEDQTY>
@@ -1964,7 +1947,7 @@ def create_sales_voucher(
                 inventory_entries += f"""<ALLINVENTORYENTRIES.LIST>
 <STOCKITEMNAME>{stock_name}</STOCKITEMNAME>
 <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-{description_tags}<RATE>{_tally_item_rate(item)}</RATE>
+{description_tags}<RATE>{_tally_rate(item["unit_price"])}</RATE>
 {discount_tag}<AMOUNT>{_tally_amount(item["total_price"])}</AMOUNT>
 <ACTUALQTY>{_tally_qty(item["quantity"])}</ACTUALQTY>
 <BILLEDQTY>{_tally_qty(item["quantity"])}</BILLEDQTY>
