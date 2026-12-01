@@ -1249,26 +1249,17 @@ def _use_gst_invoice_view():
     return TALLY_ENABLE_GST and TALLY_GST_INVOICE_VIEW
 
 
-def _build_party_ledger_block(account_name, bill_name, party_amount_str, invoice_view=False):
+def _build_party_ledger_block(account_name, party_amount_str, invoice_view=False):
 
-    # Bill-wise Details: Type of Ref = New Ref, Name = the Tally voucher number.
-    # With no name (voucher number not known) nothing is entered: no bill
-    # allocation is sent at all, never a dispatch id or other placeholder.
-    bill_allocation = ""
-    if bill_name:
-        bill_allocation = f"""
-<BILLALLOCATIONS.LIST>
-<NAME>{bill_name}</NAME>
-<BILLTYPE>New Ref</BILLTYPE>
-<AMOUNT>-{party_amount_str}</AMOUNT>
-</BILLALLOCATIONS.LIST>"""
-
+    # Bill-wise Details (Type of Ref / Name) is intentionally left empty: the
+    # user fills it in Tally. No bill allocation is sent, so no dispatch id or
+    # other placeholder ends up there.
     tag = "LEDGERENTRIES.LIST" if invoice_view else "ALLLEDGERENTRIES.LIST"
     return f"""<{tag}>
 <LEDGERNAME>{account_name}</LEDGERNAME>
 <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
 <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
-<AMOUNT>-{party_amount_str}</AMOUNT>{bill_allocation}
+<AMOUNT>-{party_amount_str}</AMOUNT>
 </{tag}>"""
 
 
@@ -1889,19 +1880,10 @@ def create_sales_voucher(
     voucher_type=None,
     created_by=None,
     discount_percent=0,
-    voucher_number=None,
 ):
 
-    """Create the sales voucher, or (voucher_number given) re-send it as an Alter.
-
-    The voucher number is only known after Tally creates the voucher, so the
-    first call sends no bill allocation. Once the number has been read back, the
-    same voucher is altered with Bill-wise Details: New Ref, Name = number.
-    """
 
     account_name = escape(account_name)
-    voucher_number = str(voucher_number or "").strip()
-    bill_name = escape(voucher_number)
     invoice_meta = invoice_meta or {}
     bill_to = bill_to or {}
 
@@ -2055,16 +2037,6 @@ def create_sales_voucher(
 <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
 <AMOUNT>{amount_str}</AMOUNT>
 </ALLLEDGERENTRIES.LIST>"""
-
-    if voucher_number:
-        # Alter the voucher just created, found by its number.
-        number_attr = escape(voucher_number, {'"': "&quot;"})
-        voucher_open = voucher_open.replace(
-            'ACTION="Create"',
-            f'TAGNAME="Voucher Number" TAGVALUE="{number_attr}" ACTION="Alter"',
-            1,
-        )
-        invoice_tags = f"{invoice_tags}\n<VOUCHERNUMBER>{bill_name}</VOUCHERNUMBER>"
 
     buyer_name = escape(str(bill_to.get("name") or account_name))
     buyer_state = escape(str(bill_to.get("state") or ""))
@@ -2317,7 +2289,6 @@ def create_sales_voucher(
 
     party_ledger_block = _build_party_ledger_block(
         account_name,
-        bill_name,
         party_amount_str,
         invoice_view=invoice_view,
     )
@@ -2352,8 +2323,7 @@ def create_sales_voucher(
 </BODY>
 </ENVELOPE>"""
     print("=" * 70)
-    action_label = "Altering" if voucher_number else "Creating"
-    print(f"{action_label} Voucher for : {reference_name} ({voucher_type_name})")
+    print(f"Creating Voucher for : {reference_name} ({voucher_type_name})")
     print(xml)
     print("=" * 70)
 

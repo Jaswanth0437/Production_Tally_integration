@@ -330,63 +330,15 @@ def _create_tally_billing(
 
         vch_type_label = str(tally_voucher_type or "").strip() or "Unknown"
 
-        # Bill-wise Details (Type of Ref = New Ref, Name = voucher number) can
-        # only be filled once the number is known. If the number was not found,
-        # nothing is entered there.
-        bill_ref_error = None
-        if voucher_number:
-            try:
-                alter_response = create_sales_voucher(
-                    account_name,
-                    amount,
-                    reference_name,
-                    reference_id,
-                    voucher_date,
-                    line_items=line_items,
-                    source_label=source_label,
-                    invoice_meta=invoice_meta,
-                    bill_to=bill_to,
-                    voucher_type=voucher_type,
-                    created_by=created_by,
-                    discount_percent=discount_percent,
-                    voucher_number=voucher_number,
-                )
-                print("\nBill Reference (Alter) Response")
-                print(alter_response)
-                # Tally reports an in-place Alter by voucher number as
-                # CREATED=1/ALTERED=0 on this build, so accept either, as long
-                # as Tally reports no errors or exceptions.
-                tally_ok = (
-                    "<ERRORS>0</ERRORS>" in alter_response
-                    and "<EXCEPTIONS>0</EXCEPTIONS>" in alter_response
-                    and (
-                        "<ALTERED>1</ALTERED>" in alter_response
-                        or "<CREATED>1</CREATED>" in alter_response
-                    )
-                )
-                if not tally_ok:
-                    bill_ref_error = (
-                        extract_tally_error(alter_response)
-                        or "Tally did not alter the voucher."
-                    )
-            except Exception as exc:
-                bill_ref_error = str(exc)
-
         if voucher_number:
             success_message = (
                 f"Voucher Created Successfully. "
                 f"Type: {vch_type_label}, Tally Voucher #{voucher_number}"
             )
-            if bill_ref_error:
-                success_message = (
-                    f"{success_message}. Bill reference was not set to the "
-                    f"voucher number ({bill_ref_error}); set it in Tally."
-                )
         else:
             success_message = (
                 f"Voucher Created Successfully. Type: {vch_type_label}. "
-                f"Voucher number not found in Tally for date {voucher_date}; "
-                "bill reference left empty."
+                f"Voucher number not found in Tally for date {voucher_date}."
             )
 
         if update_callback and not salesforce_updated:
