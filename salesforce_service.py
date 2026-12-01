@@ -49,6 +49,7 @@ from config import (
     ORDER_MANAGE_LAMINATION_THICKNESS_FIELD,
     ORDER_MANAGE_LAMINATION_TOTAL_FIELD,
     ORDER_MANAGE_MTR_FIELD,
+    ORDER_MANAGE_WEIGHT_FIELD,
     ORDER_MANAGE_OBJECT,
     ORDER_MANAGE_OPPORTUNITY_FIELD,
     ORDER_MANAGE_PRO_CODE_FIELD,
@@ -64,6 +65,8 @@ from config import (
     PRODUCT_INFO_FIELD,
     PRODUCT_LAMINATION_THICKNESS_FIELD,
     QUOTE_DISCOUNT_FIELD,
+    QUOTE_PRICE_PER_KG_FIELD,
+    TALLY_WEIGHT_FIELDS_FAMILIES,
     QUOTE_OBJECT,
     QUOTE_OPPORTUNITY_FIELD,
     STOCK_PRODUCT_INFO_FIELD,
@@ -521,6 +524,7 @@ def _order_manage_query_fields():
            {ORDER_MANAGE_REQUIRED_STOCK_FIELD},
            {ORDER_MANAGE_BUNDLE_COUNT_FIELD},
            {ORDER_MANAGE_MTR_FIELD},
+           {ORDER_MANAGE_WEIGHT_FIELD},
            Product__r.Name,
            Product__r.{PRODUCT_CODE_FIELD},
            Product__r.{PRODUCT_HSN_FIELD},
@@ -733,6 +737,8 @@ def _enrich_dispatch_line_from_order_manage(
         enriched["product_name"] = order_line["product_name"]
     if order_line.get("hsn"):
         enriched["hsn"] = order_line["hsn"]
+    if order_line.get("weight_per_piece"):
+        enriched["weight_per_piece"] = order_line["weight_per_piece"]
 
     return enriched
 
@@ -801,7 +807,7 @@ def _normalize_order_manage_line(record, opportunity_family=None):
     else:
         total_price = total_price or 0
 
-    return {
+    line = {
         "name": family,
         "product_name": product_name,
         "product_info": product_info,
@@ -812,6 +818,21 @@ def _normalize_order_manage_line(record, opportunity_family=None):
         "unit_price": unit_price or 0,
         "total_price": total_price,
     }
+
+    # Weight per piece (kg) for the Tally Weight / Total / Rate Per Kgs columns.
+    weight_families = {
+        str(f).strip().upper() for f in (TALLY_WEIGHT_FIELDS_FAMILIES or ())
+    }
+    if str(family or "").strip().upper() in weight_families:
+        try:
+            per_metre = float(record.get(ORDER_MANAGE_WEIGHT_FIELD) or 0)
+            metres = float(record.get(ORDER_MANAGE_MTR_FIELD) or 0)
+        except (TypeError, ValueError):
+            per_metre = metres = 0.0
+        if per_metre > 0 and metres > 0:
+            line["weight_per_piece"] = round(per_metre * metres, 3)
+
+    return line
 
 
 def get_opportunity_products(opportunity_id):
@@ -1089,10 +1110,66 @@ def get_dispatch(dispatch_id):
     return None
 
 
+def get_quote_price_per_kg(opportunity_id):
+
+    """Price Per Kg of the opportunity's latest quote (a Salesforce formula field:
+    ROUND(Sub_Total__c / Total_Kgs__c, 0)). Returns 0.0 when there is none."""
+
+    if not opportunity_id:
+        return 0.0
+
+    query = f"""
+    SELECT {QUOTE_PRICE_PER_KG_FIELD}
+    FROM {QUOTE_OBJECT}
+    WHERE {QUOTE_OPPORTUNITY_FIELD} = '{opportunity_id}'
+    ORDER BY CreatedDate DESC
+    LIMIT 1
+    """
+
+    try:
+        records = _run_query(query)
+    except ValueError:
+        return 0.0
+
+    if not records:
+        return 0.0
+
+    try:
+        return float(records[0].get(QUOTE_PRICE_PER_KG_FIELD) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _attach_kg_rate(line_items, opportunity_id):
+
+    """Give lines that have a weight (UPVC) the quote's Price Per Kg, for the
+    Tally "Rate Per Kgs" column. Other lines are left untouched."""
+
+    if not line_items or not any(i.get("weight_per_piece") for i in line_items):
+        return line_items
+
+    price_per_kg = get_quote_price_per_kg(opportunity_id)
+    if price_per_kg <= 0:
+        return line_items
+
+    return [
+        {**i, "kg_rate": price_per_kg} if i.get("weight_per_piece") else i
+        for i in line_items
+    ]
+
+
 def get_dispatch_line_items(dispatch_id, dispatch=None):
 
     if dispatch is None:
         dispatch = get_dispatch(dispatch_id)
+
+    line_items = _get_dispatch_line_items(dispatch_id, dispatch)
+    return _attach_kg_rate(
+        line_items, (dispatch or {}).get(DISPATCH_OPPORTUNITY_FIELD)
+    )
+
+
+def _get_dispatch_line_items(dispatch_id, dispatch):
 
     product_family = _get_opportunity_product_family(dispatch)
 

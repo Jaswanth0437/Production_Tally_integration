@@ -78,6 +78,12 @@ TALLY_CONSIGNOR_ADDRESS_BY_TYPE = {
     },
 }
 
+# Families whose voucher stock lines also carry the client's custom Tally
+# columns Weight / Total (weight) / Rate Per Kgs (UDF:KMVCH* / UDF:KMBATCH*).
+# Weight = Weight__c x Mtr__c, Total = qty x Weight, Rate Per Kgs = the quote's
+# Price Per Kg. The line rate, quantity and amount are not changed.
+TALLY_WEIGHT_FIELDS_FAMILIES = ("UPVC",)
+
 TRACK_DISPATCH_IN_SALESFORCE = True
 
 TALLY_DEFAULT_HSN_CODE = "32642000"
@@ -153,6 +159,7 @@ OPPORTUNITY_PRODUCT_FAMILY_FIELD = "Product_Family__c"
 QUOTE_OBJECT = "Quote__c"
 QUOTE_OPPORTUNITY_FIELD = "Opportunity__c"
 QUOTE_DISCOUNT_FIELD = "Discount__c"
+QUOTE_PRICE_PER_KG_FIELD = "Price_Per_Kg__c"   # formula: ROUND(Sub_Total__c / Total_Kgs__c, 0)
 
 ORDER_MANAGE_OBJECT = "Order_Manage__c"
 ORDER_MANAGE_OPPORTUNITY_FIELD = "Opportunity__c"
@@ -189,6 +196,7 @@ ORDER_MANAGE_PRO_CODE_FIELD = "Pro_Code__c"
 ORDER_MANAGE_REQUIRED_STOCK_FIELD = "Required_Stock__c"
 ORDER_MANAGE_BUNDLE_COUNT_FIELD = "Bundle_Count__c"
 ORDER_MANAGE_MTR_FIELD = "Mtr__c"
+ORDER_MANAGE_WEIGHT_FIELD = "Weight__c"   # kg per metre; x Mtr__c = kg per piece
 ORDER_MANAGE_PRODUCT_NAME_FIELD = "UPVC_Product_Name__c"
 ORDER_MANAGE_ORDER_NAME_FIELD = "Order_Name__c"
 ORDER_MANAGE_PRODUCT_INFO_FIELD = "Product_Info__c"

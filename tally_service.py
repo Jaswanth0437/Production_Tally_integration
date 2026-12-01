@@ -612,6 +612,86 @@ def _tally_amount(value):
     return f"{float(value):.2f}"
 
 
+# The client's custom Tally columns on stock lines: Weight / Total (weight) /
+# Rate Per Kgs. Names, indexes and descriptions are copied from a saved voucher
+# (U2/2026-27/1852); "line" fields sit on the inventory entry, "batch" fields
+# inside its batch allocation, and the grand total on the voucher.
+_WEIGHT_UDF = {
+    "KMVCHWEIGHT": (1208, "KMVCHWeight"),
+    "KMVCHKGS": (1209, "KMVCHKgs"),
+    "KMVCHWEIGHTTOT": (1210, "KMVCHWeightTot"),
+    "KMBATCHWEIGHTGTOT": (1205, "KMBatchWeightGTot"),
+    "KMBATCHWEIGHTTOTGTOT": (1206, "KMBatchWeightTotGTot"),
+    "KMBATCHWEIGHT": (1202, "KMBatchWeight"),
+    "KMBATCHWEIGHTTOT": (1203, "KMBatchWeightTot"),
+    "KMBATCHKGS": (1204, "KMBatchKgs"),
+    "KMBATCHWEIGHTPER": (1214, "KMBatchWeightper"),
+    "KMVCHWEIGHTTOTGTOT": (1211, "KMVCHWeightTotGTot"),
+}
+
+
+def _udf_number(name, value):
+
+    index, desc = _WEIGHT_UDF[name]
+    if isinstance(value, str):
+        text = value
+    else:
+        text = f"{float(value):.3f}".rstrip("0").rstrip(".")
+    return (
+        f'<UDF:{name}.LIST DESC="`{desc}`" ISLIST="YES" TYPE="Number" INDEX="{index}">'
+        f'<UDF:{name} DESC="`{desc}`">{text}</UDF:{name}>'
+        f"</UDF:{name}.LIST>" + "\n"
+    )
+
+
+def _line_weight_values(item):
+
+    """(weight per piece, total weight, rate per kg) for a line, or None when the
+    line has no weight data (only UPVC lines do)."""
+
+    weight = float(item.get("weight_per_piece") or 0)
+    kg_rate = float(item.get("kg_rate") or 0)
+    if weight <= 0 or kg_rate <= 0:
+        return None
+    total = round(float(item.get("quantity") or 0) * weight, 3)
+    return weight, total, kg_rate
+
+
+def _line_weight_udf_xml(item, amount_str):
+
+    """(inventory-entry UDFs, batch-allocation UDFs) for one line."""
+
+    values = _line_weight_values(item)
+    if not values:
+        return "", ""
+    weight, total, kg_rate = values
+
+    line_xml = "".join([
+        _udf_number("KMBATCHWEIGHTGTOT", weight),
+        _udf_number("KMBATCHWEIGHTTOTGTOT", total),
+        _udf_number("KMVCHWEIGHT", weight),
+        _udf_number("KMVCHKGS", kg_rate),
+        _udf_number("KMVCHWEIGHTTOT", total),
+    ])
+    batch_xml = "".join([
+        _udf_number("KMBATCHWEIGHT", weight),
+        _udf_number("KMBATCHWEIGHTTOT", total),
+        _udf_number("KMBATCHKGS", kg_rate),
+        _udf_number("KMBATCHWEIGHTPER", amount_str),
+    ])
+    return line_xml, batch_xml
+
+
+def _voucher_weight_udf_xml(items):
+
+    """Voucher-level grand total of the line weights, or "" when none."""
+
+    totals = [v[1] for v in (_line_weight_values(i) for i in items) if v]
+    if not totals:
+        return ""
+    return _udf_number("KMVCHWEIGHTTOTGTOT", round(sum(totals), 3))
+
+
 def _tally_discount_tag(item):
     discount_percent = item.get("discount_percent")
     if not discount_percent:
@@ -672,6 +752,9 @@ def _normalize_line_item(line_item):
             "unit_price": line_item["unit_price"],
             "total_price": line_item["total_price"],
         }
+        for key in ("weight_per_piece", "kg_rate"):
+            if line_item.get(key):
+                normalized[key] = line_item[key]
 
     # Keep Part No → Tally Name resolution through voucher XML build
     for key in ("tally_stock_name", "tally_part_no"):
@@ -1278,6 +1361,7 @@ def _build_line_inventory_xml(
     amount = _tally_amount(item["total_price"])
     qty = _tally_qty(item["quantity"])
     discount_tag = _tally_discount_tag(item)
+    weight_line_udf, weight_batch_udf = _line_weight_udf_xml(item, amount)
     # Stock items track location (Ignore Godowns = No) — godown is required on batch lines.
     # Use config default / optional dispatch godown; do not create godowns here.
     godown = escape(str(godown_name or TALLY_GODOWN_NAME).strip() or TALLY_GODOWN_NAME)
@@ -1287,7 +1371,7 @@ def _build_line_inventory_xml(
 <AMOUNT>{amount}</AMOUNT>
 <ACTUALQTY>{qty}</ACTUALQTY>
 <BILLEDQTY>{qty}</BILLEDQTY>
-</BATCHALLOCATIONS.LIST>"""
+{weight_batch_udf}</BATCHALLOCATIONS.LIST>"""
     accounting_block = _build_line_accounting_allocations(
         item,
         bill_to=bill_to,
@@ -1305,7 +1389,7 @@ def _build_line_inventory_xml(
 <BILLEDQTY>{qty}</BILLEDQTY>
 {hsn_tags}{gst_tags}{batch_block}
 {accounting_block}
-</ALLINVENTORYENTRIES.LIST>
+{weight_line_udf}</ALLINVENTORYENTRIES.LIST>
 """
 
     return f"""<INVENTORYALLOCATIONS.LIST>
@@ -1316,7 +1400,7 @@ def _build_line_inventory_xml(
 <ACTUALQTY>{qty}</ACTUALQTY>
 <BILLEDQTY>{qty}</BILLEDQTY>
 {hsn_tags}{gst_tags}{batch_block}
-</INVENTORYALLOCATIONS.LIST>
+{weight_line_udf}</INVENTORYALLOCATIONS.LIST>
 """
 
 
@@ -2316,7 +2400,7 @@ def create_sales_voucher(
 {party_ledger_block}
 {inventory_entries}
 {sales_ledger_entry}
-{tax_ledger_entries}{round_off_entries}</VOUCHER>
+{tax_ledger_entries}{round_off_entries}{_voucher_weight_udf_xml(normalized_items)}</VOUCHER>
 </TALLYMESSAGE>
 </REQUESTDATA>
 </IMPORTDATA>
