@@ -12,11 +12,14 @@ from config import (
     TALLY_COMPANY_GSTIN,
     TALLY_COMPANY_NAME,
     TALLY_COMPANY_STATE,
+    TALLY_CONSIGNOR_ADDRESS_BY_TYPE,
+    TALLY_DEFAULT_CONSIGNOR_ADDRESS_TYPE,
     TALLY_DEFAULT_HSN_CODE,
     TALLY_EDU_DATE_RULE,
     TALLY_ENABLE_GST,
     TALLY_GST_INVOICE_VIEW,
     TALLY_GODOWN_NAME,
+    TALLY_WAREHOUSE_CONSIGNOR_ADDRESS_TYPE,
     TALLY_WAREHOUSE_GODOWN_MAP,
     TALLY_IGST_LEDGER,
     TALLY_IGST_RATE,
@@ -169,9 +172,30 @@ def check_tally_connection():
             "company_configured": bool(str(TALLY_COMPANY_NAME or "").strip()),
             "company_name": TALLY_COMPANY_NAME,
             "auth_configured": bool(str(TALLY_USERNAME or "").strip()),
-            "message": "Cannot reach Tally. Check TALLY_URL, ngrok, and that Tally server is on.",
+            "message": (
+                "Tally is not open or the user is not logged in to Tally. "
+                "Please open Tally, log in and open the company, then try again. "
+                "Voucher not created."
+            ),
             "error": str(exc),
             **hint,
+        }
+
+    if response.status_code in (401, 403):
+        return {
+            "ok": False,
+            "connected": False,
+            "company_ok": False,
+            "company_configured": bool(str(TALLY_COMPANY_NAME or "").strip()),
+            "company_name": TALLY_COMPANY_NAME,
+            "auth_configured": bool(str(TALLY_USERNAME or "").strip()),
+            "message": (
+                "Tally login failed: wrong Tally username or password. "
+                "Log in to Tally with the correct user, then try again. "
+                "Voucher not created."
+            ),
+            "error": f"HTTP {response.status_code}",
+            **_tally_connection_hint(),
         }
 
     error = extract_tally_error(text)
@@ -209,8 +233,10 @@ def check_tally_connection():
         message = "Unexpected response from Tally."
     elif company_error or not company_name:
         message = (
-            f"Tally is reachable but company '{TALLY_COMPANY_NAME}' was not found. "
-            "Fix TALLY_COMPANY_NAME in config.py."
+            f"Tally is open but company '{TALLY_COMPANY_NAME}' is not loaded. "
+            "The user may not be logged in to Tally or has not opened the company. "
+            "Please log in and open the company in Tally, then try again. "
+            "(If it is already open, check TALLY_COMPANY_NAME.) Voucher not created."
         )
     elif duplicate_names:
         message = (
@@ -1225,30 +1251,25 @@ def _use_gst_invoice_view():
 
 def _build_party_ledger_block(account_name, bill_name, party_amount_str, invoice_view=False):
 
-    if invoice_view:
-        return f"""<LEDGERENTRIES.LIST>
-<LEDGERNAME>{account_name}</LEDGERNAME>
-<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
-<ISPARTYLEDGER>Yes</ISPARTYLEDGER>
-<AMOUNT>-{party_amount_str}</AMOUNT>
+    # Bill-wise Details: Type of Ref = New Ref, Name = the Tally voucher number.
+    # With no name (voucher number not known) nothing is entered: no bill
+    # allocation is sent at all, never a dispatch id or other placeholder.
+    bill_allocation = ""
+    if bill_name:
+        bill_allocation = f"""
 <BILLALLOCATIONS.LIST>
 <NAME>{bill_name}</NAME>
 <BILLTYPE>New Ref</BILLTYPE>
 <AMOUNT>-{party_amount_str}</AMOUNT>
-</BILLALLOCATIONS.LIST>
-</LEDGERENTRIES.LIST>"""
+</BILLALLOCATIONS.LIST>"""
 
-    return f"""<ALLLEDGERENTRIES.LIST>
+    tag = "LEDGERENTRIES.LIST" if invoice_view else "ALLLEDGERENTRIES.LIST"
+    return f"""<{tag}>
 <LEDGERNAME>{account_name}</LEDGERNAME>
 <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
 <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
-<AMOUNT>-{party_amount_str}</AMOUNT>
-<BILLALLOCATIONS.LIST>
-<NAME>{bill_name}</NAME>
-<BILLTYPE>New Ref</BILLTYPE>
-<AMOUNT>-{party_amount_str}</AMOUNT>
-</BILLALLOCATIONS.LIST>
-</ALLLEDGERENTRIES.LIST>"""
+<AMOUNT>-{party_amount_str}</AMOUNT>{bill_allocation}
+</{tag}>"""
 
 
 def _build_line_inventory_xml(
@@ -1379,6 +1400,23 @@ def extract_tally_error(response_text):
         return None
 
     return None
+
+
+def resolve_consignor_address_type(invoice_meta=None):
+
+    """e-Way Bill consignor Address Type for the dispatch warehouse.
+
+    Warehouse 2 (Unit 2) -> its own company address ("Paniampalli"); any other
+    warehouse, or none, keeps the default ("Primary").
+    """
+
+    warehouse = str((invoice_meta or {}).get("dispatch_from_name") or "").strip()
+    match = re.match(r"^warehouse\s+(\d+)\b", warehouse, re.IGNORECASE)
+    if match:
+        address_type = (TALLY_WAREHOUSE_CONSIGNOR_ADDRESS_TYPE or {}).get(match.group(1))
+        if address_type:
+            return address_type
+    return TALLY_DEFAULT_CONSIGNOR_ADDRESS_TYPE
 
 
 def resolve_dispatch_godown(invoice_meta=None):
@@ -1846,16 +1884,24 @@ def create_sales_voucher(
     voucher_date,
     line_items=None,
     source_label="Salesforce",
-    bill_reference=None,
     invoice_meta=None,
     bill_to=None,
     voucher_type=None,
     created_by=None,
     discount_percent=0,
+    voucher_number=None,
 ):
 
+    """Create the sales voucher, or (voucher_number given) re-send it as an Alter.
+
+    The voucher number is only known after Tally creates the voucher, so the
+    first call sends no bill allocation. Once the number has been read back, the
+    same voucher is altered with Bill-wise Details: New Ref, Name = number.
+    """
+
     account_name = escape(account_name)
-    bill_name = escape(bill_reference or reference_name)
+    voucher_number = str(voucher_number or "").strip()
+    bill_name = escape(voucher_number)
     invoice_meta = invoice_meta or {}
     bill_to = bill_to or {}
 
@@ -2009,6 +2055,16 @@ def create_sales_voucher(
 <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
 <AMOUNT>{amount_str}</AMOUNT>
 </ALLLEDGERENTRIES.LIST>"""
+
+    if voucher_number:
+        # Alter the voucher just created, found by its number.
+        number_attr = escape(voucher_number, {'"': "&quot;"})
+        voucher_open = voucher_open.replace(
+            'ACTION="Create"',
+            f'TAGNAME="Voucher Number" TAGVALUE="{number_attr}" ACTION="Alter"',
+            1,
+        )
+        invoice_tags = f"{invoice_tags}\n<VOUCHERNUMBER>{bill_name}</VOUCHERNUMBER>"
 
     buyer_name = escape(str(bill_to.get("name") or account_name))
     buyer_state = escape(str(bill_to.get("state") or ""))
@@ -2206,14 +2262,33 @@ def create_sales_voucher(
             )
         eway_transport_xml += "</TRANSPORTDETAILS.LIST>\n"
 
+        # Consignor Address1 / Place: only for address types configured in
+        # TALLY_CONSIGNOR_ADDRESS_BY_TYPE (Paniampalli); others are left to Tally.
+        consignor_address_type_name = resolve_consignor_address_type(invoice_meta)
+        consignor_fixed = (TALLY_CONSIGNOR_ADDRESS_BY_TYPE or {}).get(
+            consignor_address_type_name
+        ) or {}
+        consignor_address_xml = ""
+        consignor_place_xml = ""
+        if consignor_fixed.get("address"):
+            consignor_address_xml = (
+                '<CONSIGNORADDRESS.LIST TYPE="String">\n'
+                f"<CONSIGNORADDRESS>{escape(consignor_fixed['address'])}</CONSIGNORADDRESS>\n"
+                "</CONSIGNORADDRESS.LIST>\n"
+            )
+        if consignor_fixed.get("place"):
+            consignor_place_xml = (
+                f"<CONSIGNORPLACE>{escape(consignor_fixed['place'])}</CONSIGNORPLACE>\n"
+            )
+
         eway_bill_tags = """<EWAYBILLDETAILS.LIST>
-{eway_consignee_address_xml}<SUBTYPE>Supply</SUBTYPE>
+{consignor_address_xml}{eway_consignee_address_xml}<SUBTYPE>Supply</SUBTYPE>
 <DOCUMENTTYPE>Tax Invoice</DOCUMENTTYPE>
 <CONSIGNORNAME>{consignor_name}</CONSIGNORNAME>
 <CONSIGNORGSTIN>{consignor_gstin}</CONSIGNORGSTIN>
-<CONSIGNORADDRESSTYPE>Primary</CONSIGNORADDRESSTYPE>
+<CONSIGNORADDRESSTYPE>{consignor_address_type}</CONSIGNORADDRESSTYPE>
 <CONSIGNORPINCODE>{consignor_pincode}</CONSIGNORPINCODE>
-<CONSIGNORSTATENAME>{consignor_state}</CONSIGNORSTATENAME>
+{consignor_place_xml}<CONSIGNORSTATENAME>{consignor_state}</CONSIGNORSTATENAME>
 <CONSIGNEENAME>{eway_consignee_name}</CONSIGNEENAME>
 <CONSIGNEEGSTIN>{eway_consignee_gstin}</CONSIGNEEGSTIN>
 <CONSIGNEEADDRESSTYPE>Primary</CONSIGNEEADDRESSTYPE>
@@ -2226,6 +2301,9 @@ def create_sales_voucher(
 """.format(
             eway_consignee_address_xml=eway_consignee_address_xml,
             eway_transport_xml=eway_transport_xml,
+            consignor_address_type=escape(consignor_address_type_name),
+            consignor_address_xml=consignor_address_xml,
+            consignor_place_xml=consignor_place_xml,
             consignor_name=consignor_name,
             consignor_gstin=consignor_gstin,
             consignor_pincode=consignor_pincode,
@@ -2274,7 +2352,8 @@ def create_sales_voucher(
 </BODY>
 </ENVELOPE>"""
     print("=" * 70)
-    print(f"Creating Voucher for : {reference_name} ({voucher_type_name})")
+    action_label = "Altering" if voucher_number else "Creating"
+    print(f"{action_label} Voucher for : {reference_name} ({voucher_type_name})")
     print(xml)
     print("=" * 70)
 
@@ -2617,221 +2696,14 @@ def _parse_last_vch_id(response_text):
     return None
 
 
-def _fetch_voucher_by_master_id(
-    vch_id, voucher_type=None, timeout=TALLY_LOOKUP_TIMEOUT_SECONDS
-):
-
-    """Fetch one voucher by MASTERID via filtered collection.
-
-    Object export by MasterId fails on this Tally build
-    ("Could not find Voucher:<id>!"), so collection filter is used.
-    """
-
-    target_id = _normalize_master_id(vch_id)
-    if not target_id:
-        return None
-
-    static = _tally_static_variables("<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>")
-    xml = f"""<ENVELOPE>
-<HEADER>
-<VERSION>1</VERSION>
-<TALLYREQUEST>Export</TALLYREQUEST>
-<TYPE>Collection</TYPE>
-<ID>VoucherByMasterId</ID>
-</HEADER>
-<BODY>
-<DESC>
-{static}
-<TDL>
-<TDLMESSAGE>
-<COLLECTION NAME="VoucherByMasterId" ISMODIFY="No">
-<TYPE>Voucher</TYPE>
-<FETCH>VoucherNumber</FETCH>
-<FETCH>VoucherTypeName</FETCH>
-<FETCH>Narration</FETCH>
-<FETCH>MasterId</FETCH>
-<FETCH>Date</FETCH>
-<FETCH>PartyLedgerName</FETCH>
-<FILTER>MasterIdEq</FILTER>
-</COLLECTION>
-<SYSTEM TYPE="Formulae" NAME="MasterIdEq">$MasterId = {target_id}</SYSTEM>
-</TDLMESSAGE>
-</TDL>
-</DESC>
-</BODY>
-</ENVELOPE>"""
-
-    try:
-        response = _tally_post(xml, timeout=timeout)
-    except requests.RequestException:
-        return None
-
-    for voucher in _parse_daybook_vouchers(response.text):
-        if voucher.get("master_id") != target_id:
-            continue
-        if not voucher.get("number"):
-            continue
-        return {
-            "number": voucher.get("number"),
-            "type": voucher.get("type") or voucher_type,
-            "master_id": target_id,
-        }
-
-    return None
-
-
-def get_voucher_from_import_response(
-    voucher_response,
-    voucher_type=None,
-    max_attempts=1,
-    retry_delay_seconds=0.5,
-):
-
-    """Read VOUCHERNUMBER for the voucher just created using Tally LASTVCHID.
-
-    One quick attempt by default: the voucher is already in Tally, so the
-    number is a nice-to-have and must never hold up the response.
-    """
-
-    import time
-
-    vch_id = _parse_last_vch_id(voucher_response)
-    if not vch_id:
-        return None
-
-    for attempt in range(max_attempts):
-        if attempt:
-            time.sleep(retry_delay_seconds)
-
-        info = _fetch_voucher_by_master_id(vch_id, voucher_type=voucher_type)
-        if info and info.get("number"):
-            info["source"] = "lastvchid"
-            info["master_id"] = vch_id
-            return info
-
-    return None
-
-
-def _voucher_number_sort_key(voucher):
-
-    number = str((voucher or {}).get("number") or "").strip()
-    digits = re.sub(r"\D", "", number)
-    return int(digits) if digits else 0
-
-
-def _pick_latest_daybook_match(matches, voucher_type=None):
-
-    if not matches:
-        return None
-
-    preferred_type = str(voucher_type or "").strip().lower()
-    if preferred_type:
-        typed_matches = [
-            voucher
-            for voucher in matches
-            if (voucher.get("type") or "").strip().lower() == preferred_type
-        ]
-        if typed_matches:
-            matches = typed_matches
-
-    return max(matches, key=_voucher_number_sort_key)
-
-
-def get_voucher_from_daybook(
-    voucher_date,
-    reference_id,
-    voucher_type=None,
-    reference_name=None,
-    max_attempts=6,
-    retry_delay_seconds=1.5,
-    timeout=60,
-):
-
-    """Read VOUCHERNUMBER and VOUCHERTYPENAME from Tally Day Book."""
-
-    import time
-
-    date_str = str(voucher_date or "").strip()
-    ref_id = str(reference_id or "").strip()
-
-    if not date_str or not ref_id:
-        return None
-
-    extra_static = (
-        "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>\n"
-        f"<SVFROMDATE>{date_str}</SVFROMDATE>\n"
-        f"<SVTODATE>{date_str}</SVTODATE>"
-    )
-    xml = f"""<ENVELOPE>
-<HEADER>
-<TALLYREQUEST>Export Data</TALLYREQUEST>
-</HEADER>
-<BODY>
-<EXPORTDATA>
-{_export_requestdesc("Day Book", extra_static)}
-</EXPORTDATA>
-</BODY>
-</ENVELOPE>"""
-
-    ref_key = ref_id.lower()
-    name_keys = []
-    if reference_name:
-        normalized = str(reference_name).strip().lower()
-        name_keys.extend({
-            normalized,
-            normalized.replace("-", " "),
-            normalized.replace("-", ""),
-        })
-
-    for attempt in range(max_attempts):
-        if attempt:
-            time.sleep(retry_delay_seconds)
-        else:
-            time.sleep(0.5)
-
-        response = _tally_post(xml, timeout=timeout)
-        matches = []
-
-        for voucher in _parse_daybook_vouchers(response.text):
-            narration = (voucher.get("narration") or "").lower()
-            voucher_number = voucher.get("number") or ""
-            bill_blob = " ".join(voucher.get("bill_names") or []).lower()
-
-            # Narration no longer carries SF Id — also match bill ref (e.g. DN-0093).
-            matched_ref = ref_key in narration or ref_key in bill_blob
-            matched_name = any(
-                key and (key in narration or key in bill_blob)
-                for key in name_keys
-            )
-            if not matched_ref and not matched_name:
-                continue
-            if not voucher_number:
-                continue
-
-            matches.append(voucher)
-
-        if not matches:
-            continue
-
-        chosen = _pick_latest_daybook_match(matches, voucher_type=voucher_type)
-        if not chosen:
-            continue
-
-        return {
-            "number": chosen.get("number"),
-            "type": chosen.get("type") or voucher_type,
-            "source": "daybook",
-        }
-
-    return None
-
-
 def get_voucher_by_master_id(
     voucher_date,
     master_id,
     voucher_type=None,
     max_attempts=6,
     retry_delay_seconds=1.5,
+    request_timeout=60,
+    total_budget_seconds=None,
 ):
 
     """Read the voucher number by matching Day Book MASTERID against Tally LASTVCHID.
@@ -2839,6 +2711,10 @@ def get_voucher_by_master_id(
     This is the most reliable lookup: LASTVCHID from the create response equals
     the MASTERID of the exact voucher just created, so it does not depend on
     narration or reference text.
+
+    The Day Book honours the date range (unlike a filtered Voucher collection,
+    which scans the whole company), so it is fast. total_budget_seconds caps the
+    whole lookup, retries included. A timeout or network error returns None.
     """
 
     import time
@@ -2849,6 +2725,10 @@ def get_voucher_by_master_id(
     if not date_str or not target_id:
         return None
 
+    deadline = (
+        time.monotonic() + total_budget_seconds if total_budget_seconds else None
+    )
+
     extra_static = (
         "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>\n"
         f"<SVFROMDATE>{date_str}</SVFROMDATE>\n"
@@ -2868,10 +2748,18 @@ def get_voucher_by_master_id(
     for attempt in range(max_attempts):
         if attempt:
             time.sleep(retry_delay_seconds)
-        else:
-            time.sleep(0.5)
 
-        response = _tally_post(xml)
+        timeout = request_timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                return None
+            timeout = min(request_timeout, remaining)
+
+        try:
+            response = _tally_post(xml, timeout=timeout)
+        except requests.RequestException:
+            return None
 
         want = _normalize_master_id(target_id)
         for voucher in _parse_daybook_vouchers(response.text):
@@ -2899,31 +2787,28 @@ def get_voucher_after_create(
 
     """Best-effort voucher number lookup. Never raises, never blocks for long.
 
-    The voucher is already created when this runs. Direct MASTERID collection
-    is tried once (short timeout). The Day Book export is far heavier and is
-    only tried, once, when Tally gave no LASTVCHID to look up.
+    The voucher is already created when this runs. Tally's reply gives only its
+    LASTVCHID, so the number is read from the Day Book for the voucher date and
+    matched on that exact MASTERID (about 2s, versus 40s+ for a Voucher
+    collection scan). Retries briefly in case the Day Book is a moment behind,
+    all within TALLY_LOOKUP_TIMEOUT_SECONDS. There is no fallback to a
+    narration/reference match or a full-company scan: if the id is not found the
+    number simply stays empty, so a wrong number is never returned.
     """
 
+    vch_id = _parse_last_vch_id(voucher_response)
+    if not vch_id:
+        return None
+
     try:
-        info = get_voucher_from_import_response(
-            voucher_response,
-            voucher_type=voucher_type,
-        )
-        if info and info.get("number"):
-            return info
-
-        if _parse_last_vch_id(voucher_response):
-            return None
-
-        # No LASTVCHID in the response: Day Book match on bill ref (DN-xxxx)
-        # since narration is only "Created By". Single attempt, no waiting.
-        info = get_voucher_from_daybook(
+        info = get_voucher_by_master_id(
             voucher_date,
-            reference_id,
+            vch_id,
             voucher_type=voucher_type,
-            reference_name=reference_name,
-            max_attempts=1,
-            timeout=TALLY_LOOKUP_TIMEOUT_SECONDS,
+            max_attempts=3,
+            retry_delay_seconds=0.7,
+            request_timeout=TALLY_LOOKUP_TIMEOUT_SECONDS,
+            total_budget_seconds=TALLY_LOOKUP_TIMEOUT_SECONDS,
         )
         if info and info.get("number"):
             return info

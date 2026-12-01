@@ -58,6 +58,26 @@ TALLY_GODOWN_TO_WAREHOUSE_NO = {
     godown: number for number, godown in TALLY_WAREHOUSE_GODOWN_MAP.items()
 }
 
+# e-Way Bill "Consignor Details (From) > Address Type" per warehouse number.
+# Only Unit 2 (Warehouse 2) uses its own company address; every other warehouse
+# keeps "Primary".
+TALLY_DEFAULT_CONSIGNOR_ADDRESS_TYPE = "Primary"
+TALLY_WAREHOUSE_CONSIGNOR_ADDRESS_TYPE = {
+    "2": "Paniampalli",
+}
+
+# e-Way Bill "Consignor Details (From)" Address1 + Place for an Address Type.
+# Sent only when the dispatch's consignor Address Type has an entry here.
+TALLY_CONSIGNOR_ADDRESS_BY_TYPE = {
+    "Paniampalli": {
+        "address": (
+            "UNIT-2, S.F.No:296/1-3,Paniampalli, Chennimalai-A-Village, "
+            "Thoppupalayam-Post, Perundurai-Taluk, Erode-638051"
+        ),
+        "place": "CHENNIMALAI",
+    },
+}
+
 TRACK_DISPATCH_IN_SALESFORCE = True
 
 TALLY_DEFAULT_HSN_CODE = "32642000"
