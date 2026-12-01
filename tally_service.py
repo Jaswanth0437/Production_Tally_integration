@@ -2810,13 +2810,26 @@ def get_voucher_by_master_id(
                 return None
             timeout = min(request_timeout, remaining)
 
+        started = time.monotonic()
         try:
             response = _tally_post(xml, timeout=timeout)
-        except requests.RequestException:
-            return None
+        except requests.RequestException as exc:
+            # A slow Tally (e.g. right after a big import) can time out once;
+            # try again within the budget instead of giving up.
+            print(
+                f"Voucher number lookup {attempt + 1}/{max_attempts}: "
+                f"{type(exc).__name__} after {time.monotonic() - started:.1f}s"
+            )
+            continue
 
         want = _normalize_master_id(target_id)
-        for voucher in _parse_daybook_vouchers(response.text):
+        day_book = _parse_daybook_vouchers(response.text)
+        print(
+            f"Voucher number lookup {attempt + 1}/{max_attempts}: Day Book "
+            f"{date_str} -> {len(day_book)} vouchers in "
+            f"{time.monotonic() - started:.1f}s, looking for master id {want}"
+        )
+        for voucher in day_book:
             if voucher.get("master_id") != want:
                 continue
             if not voucher.get("number"):
@@ -2852,6 +2865,7 @@ def get_voucher_after_create(
 
     vch_id = _parse_last_vch_id(voucher_response)
     if not vch_id:
+        print("Voucher number lookup skipped: Tally's reply has no LASTVCHID.")
         return None
 
     try:
@@ -2859,15 +2873,15 @@ def get_voucher_after_create(
             voucher_date,
             vch_id,
             voucher_type=voucher_type,
-            max_attempts=3,
-            retry_delay_seconds=0.7,
-            request_timeout=TALLY_LOOKUP_TIMEOUT_SECONDS,
+            max_attempts=4,
+            retry_delay_seconds=1.5,
+            request_timeout=min(20, TALLY_LOOKUP_TIMEOUT_SECONDS),
             total_budget_seconds=TALLY_LOOKUP_TIMEOUT_SECONDS,
         )
         if info and info.get("number"):
             return info
-    except (requests.RequestException, ET.ParseError):
-        pass
+    except (requests.RequestException, ET.ParseError) as exc:
+        print(f"Voucher number lookup failed: {type(exc).__name__}: {exc}")
 
     return None
 

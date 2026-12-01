@@ -100,9 +100,10 @@ TALLY_EDU_DATE_RULE = os.getenv("TALLY_EDU_DATE_RULE", "true").strip().lower() n
     "off",
 )
 
-# Reading the voucher number back after a successful import is optional, so
-# those lookups get a short timeout instead of the normal 60s.
-TALLY_LOOKUP_TIMEOUT_SECONDS = 10
+# Reading the voucher number back after a successful import: total time budget
+# (retries included). A normal lookup takes ~2s; the budget only matters when
+# Tally is slow right after a big import.
+TALLY_LOOKUP_TIMEOUT_SECONDS = 30
 
 TALLY_ENABLE_GST = True
 TALLY_GST_INVOICE_VIEW = True
