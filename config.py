@@ -84,6 +84,11 @@ TALLY_CONSIGNOR_ADDRESS_BY_TYPE = {
 # Price Per Kg. The line rate, quantity and amount are not changed.
 TALLY_WEIGHT_FIELDS_FAMILIES = ("UPVC",)
 
+# Families whose stock lines show the NET rate per Nos (amount / qty, e.g.
+# 910.89) with no separate Disc %. The line amount is the same either way.
+# Other families keep the list rate plus Disc %.
+TALLY_NET_RATE_FAMILIES = ("UPVC",)
+
 TRACK_DISPATCH_IN_SALESFORCE = True
 
 TALLY_DEFAULT_HSN_CODE = "32642000"
@@ -103,7 +108,17 @@ TALLY_EDU_DATE_RULE = os.getenv("TALLY_EDU_DATE_RULE", "true").strip().lower() n
 # Reading the voucher number back after a successful import: total time budget
 # (retries included). A normal lookup takes ~2s; the budget only matters when
 # Tally is slow right after a big import.
-TALLY_LOOKUP_TIMEOUT_SECONDS = 30
+def _positive_float_env(name, default):
+
+    try:
+        value = float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+# Override with TALLY_LOOKUP_TIMEOUT_SECONDS in .env / the host environment.
+TALLY_LOOKUP_TIMEOUT_SECONDS = _positive_float_env("TALLY_LOOKUP_TIMEOUT_SECONDS", 30)
 
 TALLY_ENABLE_GST = True
 TALLY_GST_INVOICE_VIEW = True

@@ -13,6 +13,7 @@ from config import (
     TALLY_COMPANY_NAME,
     TALLY_COMPANY_STATE,
     TALLY_CONSIGNOR_ADDRESS_BY_TYPE,
+    TALLY_NET_RATE_FAMILIES,
     TALLY_DEFAULT_CONSIGNOR_ADDRESS_TYPE,
     TALLY_DEFAULT_HSN_CODE,
     TALLY_EDU_DATE_RULE,
@@ -771,6 +772,10 @@ def _apply_discount_to_line_items(line_items, discount_percent):
     if not discount_percent:
         return line_items
 
+    net_rate_families = {
+        str(f).strip().upper() for f in (TALLY_NET_RATE_FAMILIES or ())
+    }
+
     discounted = []
     for item in line_items:
         item = {**item}
@@ -779,7 +784,12 @@ def _apply_discount_to_line_items(line_items, discount_percent):
         item["total_price"] = round(
             quantity * unit_price * (1 - discount_percent / 100), 2
         )
-        item["discount_percent"] = discount_percent
+        if quantity and str(item.get("name") or "").strip().upper() in net_rate_families:
+            # Show the net rate per Nos (amount / qty) and no Disc %. The amount
+            # stays exactly what the discount produced.
+            item["unit_price"] = round(item["total_price"] / quantity, 2)
+        else:
+            item["discount_percent"] = discount_percent
         discounted.append(item)
 
     return discounted
@@ -2774,9 +2784,11 @@ def get_voucher_by_master_id(
     import time
 
     date_str = str(voucher_date or "").strip()
-    target_id = str(master_id or "").strip()
+    target_id = _normalize_master_id(master_id)
 
-    if not date_str or not target_id:
+    # Exact id only. Tally reports LASTVCHID 0 when nothing was stored; that must
+    # never be matched against a real voucher.
+    if not date_str or not target_id or int(target_id) == 0:
         return None
 
     deadline = (
@@ -2822,7 +2834,7 @@ def get_voucher_by_master_id(
             )
             continue
 
-        want = _normalize_master_id(target_id)
+        want = target_id
         day_book = _parse_daybook_vouchers(response.text)
         print(
             f"Voucher number lookup {attempt + 1}/{max_attempts}: Day Book "
@@ -2880,7 +2892,10 @@ def get_voucher_after_create(
         )
         if info and info.get("number"):
             return info
-    except (requests.RequestException, ET.ParseError) as exc:
+    except Exception as exc:
+        # Read-only and best effort: the voucher already exists in Tally, so no
+        # lookup problem may surface as a failed request (that would invite a
+        # retry, and a duplicate voucher). Report no number instead.
         print(f"Voucher number lookup failed: {type(exc).__name__}: {exc}")
 
     return None
