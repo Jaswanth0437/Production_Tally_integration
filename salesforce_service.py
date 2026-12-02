@@ -19,7 +19,9 @@ from config import (
     DISPATCH_OPPORTUNITY_FIELD,
     DISPATCH_PARTY_FIELD,
     DISPATCH_SENT_TO_TALLY_FIELD,
+    DISPATCH_TALLY_MASTER_ID_FIELD,
     DISPATCH_TALLY_VOUCHER_NUMBER_FIELD,
+    DISPATCH_TALLY_VOUCHER_STATUS_FIELD,
     DISPATCH_VEHICLE_NO_FIELD,
     DISPATCH_VOUCHER_STATUS_FIELD,
     DISPATCH_WAREHOUSE_FIELD,
@@ -1244,6 +1246,55 @@ def update_dispatch(dispatch_id, voucher_number=None, voucher_type=None):
         payload[DISPATCH_TALLY_VOUCHER_NUMBER_FIELD] = str(voucher_number)
 
     return _update_record(DISPATCH_OBJECT, dispatch_id, payload)
+
+
+def update_dispatch_voucher_state(
+    dispatch_id, master_id=None, status=None, voucher_number=None
+):
+
+    """Write the optional-voucher tracking fields (only the ones given).
+
+    Kept apart from update_dispatch on purpose: these fields exist only after
+    they are created in the org, and a failure here must never undo or block
+    the Sent_To_Tally__c mark that prevents a duplicate voucher.
+    """
+
+    payload = {}
+    if master_id:
+        payload[DISPATCH_TALLY_MASTER_ID_FIELD] = str(master_id)
+    if status:
+        payload[DISPATCH_TALLY_VOUCHER_STATUS_FIELD] = str(status)
+    if voucher_number:
+        payload[DISPATCH_TALLY_VOUCHER_NUMBER_FIELD] = str(voucher_number)
+
+    if not payload:
+        return True
+
+    return _update_record(DISPATCH_OBJECT, dispatch_id, payload)
+
+
+def get_dispatches_pending_refresh(limit=25):
+
+    """Dispatches whose Tally voucher is still Optional and has a master id."""
+
+    limit = max(1, min(int(limit or 25), 200))
+
+    query = f"""
+    SELECT Id,
+           Name,
+           Dispatched_Date__c,
+           Planned_Date__c,
+           {DISPATCH_TALLY_MASTER_ID_FIELD},
+           {DISPATCH_TALLY_VOUCHER_STATUS_FIELD},
+           {DISPATCH_TALLY_VOUCHER_NUMBER_FIELD}
+    FROM {DISPATCH_OBJECT}
+    WHERE {DISPATCH_TALLY_VOUCHER_STATUS_FIELD} = 'Optional'
+      AND {DISPATCH_TALLY_MASTER_ID_FIELD} != null
+    ORDER BY LastModifiedDate ASC
+    LIMIT {limit}
+    """
+
+    return _run_query(query)
 
 
 def _first_nonempty(*values):

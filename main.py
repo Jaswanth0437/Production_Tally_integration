@@ -7,9 +7,13 @@ from pydantic import BaseModel, Field
 
 from config import (
     DISPATCH_SENT_TO_TALLY_FIELD,
+    DISPATCH_TALLY_MASTER_ID_FIELD,
     DISPATCH_TALLY_VOUCHER_NUMBER_FIELD,
+    DISPATCH_TALLY_VOUCHER_STATUS_FIELD,
     SALESFORCE_AUTH_MODE,
     TALLY_OPTIONAL_VOUCHERS,
+    TALLY_LOOKUP_TIMEOUT_SECONDS,
+    TALLY_TRACK_VOUCHER_STATE,
     TRACK_DISPATCH_IN_SALESFORCE,
 )
 from salesforce_service import (
@@ -26,7 +30,9 @@ from salesforce_service import (
     get_opportunity_amount,
     get_opportunity_close_date,
     get_opportunity_products,
+    get_dispatches_pending_refresh,
     update_dispatch,
+    update_dispatch_voucher_state,
     update_opportunity,
 )
 from stock_sync_service import sync_tally_stock_to_salesforce
@@ -43,6 +49,8 @@ from tally_service import (
     get_tally_products,
     get_tally_stock_item_name,
     get_voucher_after_create,
+    get_voucher_by_master_id,
+    _parse_last_vch_id,
     match_line_items_to_tally_stock,
     multi_rate_product_codes,
     parse_voucher_type_option,
@@ -164,6 +172,7 @@ def _create_tally_billing(
     voucher_type=None,
     created_by=None,
     discount_percent=0,
+    state_callback=None,
 ):
 
     print("\n" + "=" * 70)
@@ -328,6 +337,20 @@ def _create_tally_billing(
             except Exception as exc:
                 salesforce_error = salesforce_error or str(exc)
                 print(f"Salesforce voucher number update failed: {exc}")
+
+        # Keep the master id (never changes) and the Optional/Regular status so
+        # /refresh-voucher-numbers can re-read the real number later. Best
+        # effort: a failure here must not affect the already-created voucher.
+        if state_callback and TALLY_TRACK_VOUCHER_STATE:
+            try:
+                state_callback(
+                    master_id=(voucher_info or {}).get("master_id")
+                    or _parse_last_vch_id(voucher_response),
+                    status="Optional" if TALLY_OPTIONAL_VOUCHERS else "Regular",
+                )
+                print("Salesforce Updated : Tally master id + voucher status saved")
+            except Exception as exc:
+                print(f"Salesforce voucher state update failed: {exc}")
 
         vch_type_label = str(tally_voucher_type or "").strip() or "Unknown"
 
@@ -722,6 +745,13 @@ def create_dispatch_invoice(
             voucher_type=voucher_type,
             created_by=resolved_created_by,
             discount_percent=discount_percent,
+            state_callback=(
+                (lambda master_id=None, status=None: update_dispatch_voucher_state(
+                    dispatch_id, master_id=master_id, status=status
+                ))
+                if TRACK_DISPATCH_IN_SALESFORCE
+                else None
+            ),
         )
     except Exception as e:
         return {
@@ -730,3 +760,125 @@ def create_dispatch_invoice(
         }
     finally:
         _end_request(dispatch_id)
+
+
+@app.post("/refresh-voucher-numbers")
+def refresh_voucher_numbers(
+    limit: int = Query(
+        default=25,
+        ge=1,
+        le=100,
+        description="Max Optional dispatches to refresh in one run",
+    ),
+):
+
+    """Re-read each Optional voucher's real number from Tally by master id.
+
+    Read-only in Tally; it never creates a voucher. Needs the two Dispatch
+    fields (Tally_Voucher_Master_ID__c, Tally_Voucher_Status__c) and
+    TALLY_TRACK_VOUCHER_STATE=true. A voucher not visible in the Day Book is
+    only reported, never changed.
+    """
+
+    if not TALLY_TRACK_VOUCHER_STATE:
+        return {
+            "success": False,
+            "message": (
+                "Voucher refresh is off. Create the Dispatch fields in Salesforce, "
+                "then set TALLY_TRACK_VOUCHER_STATE=true and restart."
+            ),
+        }
+
+    if not _begin_request("refresh-voucher-numbers"):
+        return dict(_ALREADY_RUNNING)
+
+    try:
+        connection = check_tally_connection()
+        if not connection.get("ok"):
+            return {"success": False, "message": connection.get("message")}
+
+        try:
+            pending = get_dispatches_pending_refresh(limit)
+        except Exception as exc:
+            return {
+                "success": False,
+                "message": f"Could not read pending dispatches from Salesforce: {exc}",
+            }
+
+        results = []
+        counts = {"updated": 0, "unchanged": 0, "not_visible": 0, "errors": 0}
+
+        for record in pending:
+            dispatch_id = record["Id"]
+            row = {"dispatch_id": dispatch_id, "name": record.get("Name")}
+            try:
+                master_id = str(record.get(DISPATCH_TALLY_MASTER_ID_FIELD) or "").strip()
+                voucher_date = to_tally_voucher_date(
+                    record.get("Dispatched_Date__c") or record.get("Planned_Date__c")
+                )
+                info = get_voucher_by_master_id(
+                    voucher_date,
+                    master_id,
+                    max_attempts=1,
+                    request_timeout=min(30, TALLY_LOOKUP_TIMEOUT_SECONDS),
+                    total_budget_seconds=TALLY_LOOKUP_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:
+                row.update(result="error", message=f"{type(exc).__name__}: {exc}")
+                counts["errors"] += 1
+                results.append(row)
+                continue
+
+            if not info:
+                row.update(
+                    result="not_visible",
+                    message=(
+                        f"Master id {master_id} not found in the Tally Day Book for "
+                        f"{voucher_date}. Left unchanged."
+                    ),
+                )
+                counts["not_visible"] += 1
+                results.append(row)
+                continue
+
+            new_number = info.get("number")
+            new_status = "Optional" if info.get("optional") else "Regular"
+            old_number = str(record.get(DISPATCH_TALLY_VOUCHER_NUMBER_FIELD) or "").strip()
+            old_status = str(record.get(DISPATCH_TALLY_VOUCHER_STATUS_FIELD) or "").strip()
+
+            if new_number == old_number and new_status == old_status:
+                row.update(result="unchanged", number=new_number, status=new_status)
+                counts["unchanged"] += 1
+                results.append(row)
+                continue
+
+            try:
+                update_dispatch_voucher_state(
+                    dispatch_id,
+                    status=new_status,
+                    voucher_number=new_number,
+                )
+            except Exception as exc:
+                row.update(result="error", message=f"Salesforce update failed: {exc}")
+                counts["errors"] += 1
+                results.append(row)
+                continue
+
+            row.update(
+                result="updated",
+                old_number=old_number,
+                number=new_number,
+                old_status=old_status,
+                status=new_status,
+            )
+            counts["updated"] += 1
+            results.append(row)
+
+        return {
+            "success": True,
+            "checked": len(pending),
+            **counts,
+            "results": results,
+        }
+    finally:
+        _end_request("refresh-voucher-numbers")

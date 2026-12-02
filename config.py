@@ -195,6 +195,23 @@ DISPATCH_SENT_TO_TALLY_FIELD = "Sent_To_Tally__c"
 DISPATCH_VOUCHER_STATUS_FIELD = "Voucher_Status__c"
 DISPATCH_TALLY_VOUCHER_NUMBER_FIELD = "Tally_Voucher_Number__c"
 
+# Voucher-state tracking for optional vouchers (needs two NEW Dispatch fields
+# created in Salesforce first):
+#   Tally_Voucher_Master_ID__c  Text(20)   - Tally MASTERID (LASTVCHID), never changes
+#   Tally_Voucher_Status__c     Picklist    - Optional / Regular
+# An optional voucher's number can change when Tally renumbers it, so the master
+# id is kept and /refresh-voucher-numbers re-reads the real number from Tally.
+# Off by default: set TALLY_TRACK_VOUCHER_STATE=true only after both fields exist
+# in that org (otherwise the extra write fails; the voucher itself is unaffected).
+DISPATCH_TALLY_MASTER_ID_FIELD = "Tally_Voucher_Master_ID__c"
+DISPATCH_TALLY_VOUCHER_STATUS_FIELD = "Tally_Voucher_Status__c"
+TALLY_TRACK_VOUCHER_STATE = os.getenv("TALLY_TRACK_VOUCHER_STATE", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+
 # Dispatch transport / invoice header fields
 DISPATCH_VEHICLE_NO_FIELD = "Vehicle_Number__c"
 DISPATCH_DESTINATION_FIELD = "Destination__c"

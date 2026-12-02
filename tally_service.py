@@ -2784,6 +2784,7 @@ def _parse_daybook_vouchers(response_text):
             "narration": _clean_tally_text(voucher.findtext("NARRATION") or ""),
             "date": _clean_tally_text(voucher.findtext("DATE") or ""),
             "master_id": _normalize_master_id(master_id),
+            "optional": (voucher.findtext("ISOPTIONAL") or "").strip().lower() == "yes",
             "bill_names": bill_names,
             "party": party,
         })
@@ -2889,6 +2890,7 @@ def get_voucher_by_master_id(
                 "number": voucher.get("number"),
                 "type": voucher.get("type") or voucher_type,
                 "master_id": want,
+                "optional": bool(voucher.get("optional")),
                 "source": "masterid",
             }
 
