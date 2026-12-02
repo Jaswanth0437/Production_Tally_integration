@@ -23,6 +23,7 @@ from config import (
     TALLY_WAREHOUSE_CONSIGNOR_ADDRESS_TYPE,
     TALLY_WAREHOUSE_GODOWN_MAP,
     TALLY_IGST_LEDGER,
+    TALLY_OPTIONAL_VOUCHERS,
     TALLY_IGST_RATE,
     TALLY_LOOKUP_TIMEOUT_SECONDS,
     TALLY_PASSWORD,
@@ -2002,6 +2003,19 @@ def create_sales_voucher(
     invoice_meta = invoice_meta or {}
     bill_to = bill_to or {}
 
+    # GST (CGST+SGST vs IGST) and place of supply follow the DELIVERY state.
+    # invoice_meta["shipping_state"] is the Account's billing state when
+    # "Same as Billing Address" is ticked, otherwise the shipping address state.
+    # A blank shipping state falls back to the billing state.
+    tax_state = str(
+        invoice_meta.get("shipping_state") or bill_to.get("state") or ""
+    ).strip()
+    tax_party = {**bill_to, "state": tax_state}
+    print(
+        f"GST state: {tax_state or '(none)'} "
+        f"(billing: {str(bill_to.get('state') or '').strip() or '(none)'})"
+    )
+
     option = parse_voucher_type_option(voucher_type)
     voucher_type_name = _resolve_voucher_type(option["voucher_type"])
     sales_ledger_name = str(option["sales_ledger"] or DEFAULT_SALES_LEDGER).strip()
@@ -2042,7 +2056,7 @@ def create_sales_voucher(
                 line_xml = _build_line_inventory_xml(
                     item,
                     godown_name=godown_for_lines,
-                    bill_to=bill_to,
+                    bill_to=tax_party,
                     multi_rate_codes=multi_rate_codes,
                     sales_ledger=sales_ledger_name,
                 )
@@ -2092,10 +2106,10 @@ def create_sales_voucher(
 
     if invoice_view:
         tax_ledger_entries, party_total = _build_tax_ledger_entries(
-            taxable_amount, bill_to, invoice_view=True
+            taxable_amount, tax_party, invoice_view=True
         )
     else:
-        tax_ledger_entries, party_total = _build_tax_ledger_entries(taxable_amount, bill_to)
+        tax_ledger_entries, party_total = _build_tax_ledger_entries(taxable_amount, tax_party)
 
     round_off_entries = ""
     if TALLY_ENABLE_ROUND_OFF:
@@ -2107,6 +2121,10 @@ def create_sales_voucher(
         )
 
     party_amount_str = _tally_amount(party_total)
+
+    # Optional voucher: saved and numbered, but not in books/stock/GST until
+    # converted to Regular in Tally.
+    optional_tag = "<ISOPTIONAL>Yes</ISOPTIONAL>\n" if TALLY_OPTIONAL_VOUCHERS else ""
 
     if normalized_items:
         if TALLY_VOUCHER_MODE == "item_invoice":
@@ -2186,8 +2204,8 @@ def create_sales_voucher(
         buyer_tags += f"\n<PARTYPINCODE>{buyer_postal}</PARTYPINCODE>"
     if buyer_gstin:
         buyer_tags += f"\n<PARTYGSTIN>{buyer_gstin}</PARTYGSTIN>"
-    if TALLY_ENABLE_GST and buyer_state:
-        buyer_tags += f"\n<PLACEOFSUPPLY>{buyer_state}</PLACEOFSUPPLY>"
+    if TALLY_ENABLE_GST and (tax_state or buyer_state):
+        buyer_tags += f"\n<PLACEOFSUPPLY>{escape(tax_state) or buyer_state}</PLACEOFSUPPLY>"
     if TALLY_ENABLE_GST and invoice_view:
         buyer_tags += "\n<GSTREGISTRATIONTYPE>Regular</GSTREGISTRATIONTYPE>"
     if TALLY_ENABLE_GST and TALLY_COMPANY_GSTIN:
@@ -2419,7 +2437,7 @@ def create_sales_voucher(
 <TALLYMESSAGE>
 {voucher_open}
 <DATE>{voucher_date}</DATE>
-{invoice_tags}
+{optional_tag}{invoice_tags}
 <VOUCHERTYPENAME>{voucher_type_name}</VOUCHERTYPENAME>
 <PARTYLEDGERNAME>{account_name}</PARTYLEDGERNAME>
 <NARRATION>{_build_voucher_narration(created_by)}</NARRATION>

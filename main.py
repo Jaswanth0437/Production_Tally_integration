@@ -9,6 +9,7 @@ from config import (
     DISPATCH_SENT_TO_TALLY_FIELD,
     DISPATCH_TALLY_VOUCHER_NUMBER_FIELD,
     SALESFORCE_AUTH_MODE,
+    TALLY_OPTIONAL_VOUCHERS,
     TRACK_DISPATCH_IN_SALESFORCE,
 )
 from salesforce_service import (
@@ -339,6 +340,12 @@ def _create_tally_billing(
             success_message = (
                 f"Voucher Created Successfully. Type: {vch_type_label}. "
                 f"Voucher number not found in Tally for date {voucher_date}."
+            )
+
+        if TALLY_OPTIONAL_VOUCHERS:
+            success_message = (
+                f"{success_message} It is an OPTIONAL voucher: review it in "
+                "Tally and convert it to Regular to post it."
             )
 
         if update_callback and not salesforce_updated:

@@ -120,6 +120,17 @@ def _positive_float_env(name, default):
 # Override with TALLY_LOOKUP_TIMEOUT_SECONDS in .env / the host environment.
 TALLY_LOOKUP_TIMEOUT_SECONDS = _positive_float_env("TALLY_LOOKUP_TIMEOUT_SECONDS", 30)
 
+# Create vouchers as TallyPrime "Optional" vouchers (ISOPTIONAL=Yes): saved with
+# a voucher number but kept out of books, stock and GST until someone converts
+# them to Regular in Tally. Off by default; set TALLY_OPTIONAL_VOUCHERS=true in
+# .env / the host environment to turn it on.
+TALLY_OPTIONAL_VOUCHERS = os.getenv("TALLY_OPTIONAL_VOUCHERS", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+
 TALLY_ENABLE_GST = True
 TALLY_GST_INVOICE_VIEW = True
 TALLY_COMPANY_STATE = "Tamil Nadu"
