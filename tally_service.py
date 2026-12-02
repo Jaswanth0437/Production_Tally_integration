@@ -182,6 +182,27 @@ def check_tally_connection():
             **hint,
         }
 
+    # The tunnel (ngrok) is up but nothing answers behind it: Tally is closed or
+    # its server is off. Same situation as "cannot reach Tally".
+    ngrok_error = response.headers.get("ngrok-error-code")
+    if ngrok_error or response.status_code in (502, 503, 504):
+        return {
+            "ok": False,
+            "connected": False,
+            "company_ok": False,
+            "company_configured": bool(str(TALLY_COMPANY_NAME or "").strip()),
+            "company_name": TALLY_COMPANY_NAME,
+            "auth_configured": bool(str(TALLY_USERNAME or "").strip()),
+            "message": (
+                "Tally is not open or the user is not logged in to Tally. "
+                "Please open Tally, log in and open the company, then try again. "
+                "Voucher not created."
+            ),
+            "error": f"HTTP {response.status_code}"
+            + (f" ({ngrok_error})" if ngrok_error else ""),
+            **_tally_connection_hint(),
+        }
+
     if response.status_code in (401, 403):
         return {
             "ok": False,
