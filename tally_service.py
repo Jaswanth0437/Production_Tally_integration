@@ -32,6 +32,7 @@ from config import (
     TALLY_ROUNDING_LIMIT,
     TALLY_ROUNDING_METHOD,
     TALLY_ENABLE_ROUND_OFF,
+    TALLY_VERIFY_LEDGER_DETAILS,
     TALLY_SGST_LEDGER,
     TALLY_SGST_RATE,
     TALLY_UNIT_NAME,
@@ -1925,6 +1926,254 @@ def create_ledger(customer_name, bill_to=None):
 
 
 # ==========================================
+# Ledger check (read-only)
+# ==========================================
+#
+# Vouchers only USE ledgers that already exist in Tally. Nothing here (or in the
+# voucher flow) creates or alters a ledger, and no Salesforce address is pushed
+# into a Tally ledger. A missing ledger is reported as an error instead.
+
+def get_ledger_details(ledger_name):
+
+    """Read-only: the Tally ledger's name, GSTIN, state, pincode and address.
+
+    Returns None if no such ledger exists. Raises requests.RequestException if
+    Tally cannot be reached and RuntimeError if the reply is not understandable
+    (so a Tally outage is never mistaken for a missing ledger).
+    """
+
+    wanted = str(ledger_name or "").strip()
+    if not wanted:
+        return None
+
+    static = _tally_static_variables("<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>")
+    xml = f"""<ENVELOPE>
+<HEADER>
+<VERSION>1</VERSION>
+<TALLYREQUEST>Export</TALLYREQUEST>
+<TYPE>Object</TYPE>
+<SUBTYPE>Ledger</SUBTYPE>
+<ID TYPE="Name">{escape(wanted)}</ID>
+</HEADER>
+<BODY>
+<DESC>
+{static}
+<FETCHLIST>
+<FETCH>Name</FETCH>
+<FETCH>Parent</FETCH>
+<FETCH>GSTIN</FETCH>
+<FETCH>PartyGSTIN</FETCH>
+<FETCH>Address</FETCH>
+<FETCH>PinCode</FETCH>
+<FETCH>LedStateName</FETCH>
+<FETCH>StateName</FETCH>
+<FETCH>LedMailingDetails</FETCH>
+<FETCH>LedGSTRegDetails</FETCH>
+</FETCHLIST>
+</DESC>
+</BODY>
+</ENVELOPE>"""
+
+    text = _sanitize_tally_xml(_tally_post(xml).text)
+
+    if "<ENVELOPE" not in text and "<RESPONSE" not in text:
+        # Not a Tally reply (e.g. an ngrok error page): unknown, not "missing".
+        raise RuntimeError(f"Tally did not answer the ledger check for '{wanted}'.")
+
+    if "Could not find" in text:
+        return None
+
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        raise RuntimeError(
+            f"Could not read Tally's reply while checking ledger '{wanted}'."
+        )
+
+    for node in root.findall(".//LEDGER"):
+        # Skip counters like <LEDGER>0</LEDGER> in company info.
+        name = _clean_tally_text(
+            node.get("NAME") or node.get("REQNAME") or node.findtext("NAME") or ""
+        )
+        if not name or name.isdigit() or name.casefold() != wanted.casefold():
+            continue
+
+        def texts(*tags):
+            found = []
+            for tag in tags:
+                for el in node.iter(tag):
+                    value = _clean_tally_text(el.text or "")
+                    if value and value not in found:
+                        found.append(value)
+            return found
+
+        gst = texts("GSTIN", "PARTYGSTIN")
+        pins = texts("PINCODE")
+        states = texts("LEDSTATENAME", "STATENAME", "STATE")
+        return {
+            "name": name,
+            "parent": _clean_tally_text(node.findtext("PARENT") or ""),
+            "gstin": gst[0] if gst else "",
+            "pincode": pins[0] if pins else "",
+            "state": states[0] if states else "",
+            "address": texts("ADDRESS"),
+        }
+
+    return None
+
+
+def ledger_exists_in_tally(ledger_name):
+
+    """True/False whether a ledger with this name exists (read-only)."""
+
+    return get_ledger_details(ledger_name) is not None
+
+
+def _alnum(value):
+
+    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+
+
+def _address_tokens(*parts):
+
+    text = " ".join(str(p or "") for p in parts).lower()
+    return {t for t in re.findall(r"[a-z0-9]+", text) if len(t) >= 3}
+
+
+def check_party_ledger_matches(account_name, bill_to=None):
+
+    """Compare the Salesforce billing details with the Tally ledger (read-only).
+
+    Checks GSTIN, state, pincode and address. Never writes to Tally. Anything
+    that differs, or is blank in Tally, is listed in the returned message so the
+    right side can be corrected before the voucher is created.
+    """
+
+    bill_to = bill_to or {}
+    name = str(account_name or "").strip()
+    ledger = get_ledger_details(name)
+
+    if ledger is None:
+        return {
+            "success": False,
+            "message": (
+                f"Ledger not found in Tally: '{name}' (Party (customer) ledger). "
+                "Create it in Tally with the same name as the Salesforce Account, "
+                "then try again. Voucher not created."
+            ),
+            "problems": [f"Ledger '{name}' not found"],
+        }
+
+    problems = []
+
+    sf_gst = re.sub(r"[^A-Za-z0-9]", "", str(bill_to.get("gstin") or "")).upper()
+    tl_gst = re.sub(r"[^A-Za-z0-9]", "", ledger.get("gstin") or "").upper()
+    if sf_gst and sf_gst != tl_gst:
+        problems.append(
+            f"GST number: Salesforce = {sf_gst}, Tally = {tl_gst or '(not set)'}"
+        )
+
+    sf_state = str(bill_to.get("state") or "").strip()
+    if sf_state and _alnum(sf_state) != _alnum(ledger.get("state")):
+        problems.append(
+            f"State: Salesforce = {sf_state}, Tally = {ledger.get('state') or '(not set)'}"
+        )
+
+    sf_pin = _format_postal(bill_to.get("postal"))
+    tl_pin = re.sub(r"\D", "", ledger.get("pincode") or "")
+    if sf_pin and re.sub(r"\D", "", sf_pin) != tl_pin:
+        problems.append(
+            f"Pincode: Salesforce = {sf_pin}, Tally = {tl_pin or '(not set)'}"
+        )
+
+    sf_tokens = _address_tokens(bill_to.get("street"), bill_to.get("city"))
+    tl_text = ", ".join(ledger.get("address") or [])
+    tl_tokens = _address_tokens(tl_text)
+    if sf_tokens:
+        if not tl_tokens:
+            problems.append(
+                "Address: Salesforce has an address but Tally has none on this ledger"
+            )
+        else:
+            overlap = len(sf_tokens & tl_tokens) / min(len(sf_tokens), len(tl_tokens))
+            if overlap < 0.6:
+                sf_text = ", ".join(
+                    p for p in (bill_to.get("street"), bill_to.get("city")) if p
+                )
+                problems.append(
+                    f"Address: Salesforce = '{sf_text}', Tally = '{tl_text}'"
+                )
+
+    if not problems:
+        return {"success": True, "message": "Ledger details match Salesforce.", "problems": []}
+
+    return {
+        "success": False,
+        "problems": problems,
+        "message": (
+            f"Ledger '{ledger['name']}' in Tally does not match the Salesforce "
+            "Account: " + "; ".join(problems) + ". Correct the Account in "
+            "Salesforce or the ledger in Tally so they agree, then try again. "
+            "Nothing was changed in Tally. Voucher not created."
+        ),
+    }
+
+
+def find_missing_ledgers(account_name, voucher_type=None, bill_to=None, invoice_meta=None):
+
+    """Ledgers this voucher needs that are NOT in Tally.
+
+    Needs: party ledger, Sales ledger of the chosen voucher type, the GST
+    ledgers for the delivery state (CGST+SGST in-state, IGST otherwise) and the
+    Round Off ledger when rounding is on.
+    Returns {"success", "missing": [{"name", "role"}], "message"}.
+    """
+
+    bill_to = bill_to or {}
+    invoice_meta = invoice_meta or {}
+
+    required = [(str(account_name or "").strip(), "Party (customer) ledger")]
+
+    sales_ledger = (
+        parse_voucher_type_option(voucher_type).get("sales_ledger")
+        or DEFAULT_SALES_LEDGER
+    )
+    required.append((sales_ledger, "Sales ledger"))
+
+    if TALLY_ENABLE_GST:
+        tax_state = str(
+            invoice_meta.get("shipping_state") or bill_to.get("state") or ""
+        ).strip()
+        if _is_intra_state_sale({**bill_to, "state": tax_state}):
+            required.append((TALLY_CGST_LEDGER, "CGST ledger"))
+            required.append((TALLY_SGST_LEDGER, "SGST ledger"))
+        else:
+            required.append((TALLY_IGST_LEDGER, "IGST ledger"))
+
+    if TALLY_ENABLE_ROUND_OFF:
+        required.append((TALLY_ROUND_OFF_LEDGER, "Round Off ledger"))
+
+    missing = []
+    for name, role in required:
+        if not ledger_exists_in_tally(name):
+            missing.append({"name": name, "role": role})
+
+    if not missing:
+        return {"success": True, "missing": [], "message": "All ledgers exist in Tally."}
+
+    listed = "; ".join(f"'{m['name']}' ({m['role']})" for m in missing)
+    return {
+        "success": False,
+        "missing": missing,
+        "message": (
+            f"Ledger not found in Tally: {listed}. Create it in Tally with the "
+            "same name, then try again. This app does not create or update "
+            "ledgers. Voucher not created."
+        ),
+    }
+
+
+# ==========================================
 # Create Voucher
 # ==========================================
 def parse_voucher_type_option(value):
@@ -2113,7 +2362,8 @@ def create_sales_voucher(
 
     round_off_entries = ""
     if TALLY_ENABLE_ROUND_OFF:
-        ensure_round_off_ledger()
+        # The Round Off ledger must already exist in Tally (checked up front by
+        # find_missing_ledgers); it is never created or altered here.
         party_total, round_off_amount = _round_to_nearest_rupee(party_total)
         round_off_entries = _build_round_off_ledger_entry(
             round_off_amount,
