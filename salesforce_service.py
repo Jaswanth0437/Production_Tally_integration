@@ -1049,6 +1049,7 @@ def _dispatch_select_fields():
            Opportunity__r.Shipping_Address__r.{ACCOUNT_BILLING_COUNTRY_FIELD},
            Opportunity__r.Shipping_Address__r.{ACCOUNT_BILLING_POSTAL_FIELD},
            Opportunity__r.Shipping_Address__r.{ACCOUNT_GSTIN_FIELD},
+           Opportunity__r.Shipping_Address__r.{ACCOUNT_PAN_FIELD},
            Opportunity__r.{OPPORTUNITY_SHIPPING_STREET_FIELD},
            Opportunity__r.{OPPORTUNITY_SHIPPING_CITY_FIELD},
            Opportunity__r.{OPPORTUNITY_SHIPPING_STATE_FIELD},
@@ -1373,6 +1374,7 @@ def _get_dispatch_consignee(dispatch):
             or shipping_account.get(ACCOUNT_BILLING_POSTAL_FIELD)
         ),
         "gstin": shipping_account.get(ACCOUNT_GSTIN_FIELD),
+        "pan": shipping_account.get(ACCOUNT_PAN_FIELD),
     }
 
 
@@ -1380,6 +1382,7 @@ def get_dispatch_invoice_meta(dispatch):
 
     consignee = _get_dispatch_consignee(dispatch)
     warehouse = dispatch.get("Warehouses__r") or {}
+    opp = dispatch.get("Opportunity__r") or {}
 
     return {
         "consignee": consignee.get("name"),
@@ -1389,6 +1392,8 @@ def get_dispatch_invoice_meta(dispatch):
         "shipping_country": consignee.get("country"),
         "shipping_postal": consignee.get("postal"),
         "shipping_gstin": consignee.get("gstin"),
+        "shipping_pan": consignee.get("pan"),
+        "shipping_same_as_billing": bool(opp.get(OPPORTUNITY_SAME_AS_BILLING_FIELD)),
         "dispatch_from_name": warehouse.get("Name"),
         "dispatch_from_location": warehouse.get(WAREHOUSE_LOCATION_FIELD),
         "vehicle_number": dispatch.get(DISPATCH_VEHICLE_NO_FIELD),

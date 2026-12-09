@@ -14,7 +14,6 @@ from config import (
     TALLY_OPTIONAL_VOUCHERS,
     TALLY_LOOKUP_TIMEOUT_SECONDS,
     TALLY_TRACK_VOUCHER_STATE,
-    TALLY_VERIFY_LEDGER_DETAILS,
     TRACK_DISPATCH_IN_SALESFORCE,
 )
 from salesforce_service import (
@@ -46,8 +45,8 @@ from tally_service import (
     consolidate_line_items,
     create_sales_voucher,
     extract_tally_error,
-    check_party_ledger_matches,
     find_missing_ledgers,
+    resolve_invoice_parties,
     get_tally_products,
     get_tally_stock_item_name,
     get_voucher_after_create,
@@ -215,23 +214,37 @@ def _create_tally_billing(
             ),
         }
 
-    tax_state = str(
-        (invoice_meta or {}).get("shipping_state") or (bill_to or {}).get("state") or ""
-    ).strip()
-    if not tax_state:
+    # Tally stays read-only. Billing and Shipping on the invoice come from the
+    # customer's Tally ledgers; Salesforce is only compared against them, and any
+    # difference (or a missing ledger / unreachable Tally) blocks the voucher.
+    print("\nChecking customer ledgers in Tally")
+    try:
+        parties = resolve_invoice_parties(account_name, bill_to, invoice_meta)
+    except (requests.RequestException, RuntimeError) as exc:
+        print(f"Ledger check failed: {exc}")
         return {
             "success": False,
             "message": (
-                "State is missing, so GST (CGST+SGST or IGST) cannot be decided. "
-                "Fill the Billing State on the Account, and the Shipping State on the "
-                "Opportunity if it ships to a different address. Voucher not created."
+                "Invoice creation blocked: Tally is not reachable or did not answer "
+                f"({type(exc).__name__}: {exc}), so the customer ledger could not be "
+                "checked. Open Tally and retry. No voucher was created."
             ),
         }
+    print(parties.get("message"))
+    if not parties.get("success"):
+        return {
+            "success": False,
+            "message": parties.get("message"),
+            "problems": parties.get("problems") or [],
+            "missing_ledgers": parties.get("missing") or [],
+        }
 
-    # Ledgers are only USED, never created or updated: nothing from Salesforce
-    # (address, GST, state) is written to a Tally ledger. A missing ledger stops
-    # the voucher with a clear error.
-    print("\nChecking ledgers exist in Tally")
+    # A Salesforce/Tally mismatch does not block: the invoice uses the Tally
+    # details and the warning below is added to the result.
+    ledger_warning = parties.get("warning_message") or ""
+    bill_to = parties["bill_to"]
+    invoice_meta = {**(invoice_meta or {}), **parties["invoice_meta"]}
+
     try:
         ledger_check = find_missing_ledgers(
             account_name,
@@ -244,8 +257,9 @@ def _create_tally_billing(
         return {
             "success": False,
             "message": (
-                f"Could not verify the ledgers in Tally ({type(exc).__name__}: {exc}). "
-                "Voucher not created. Check that Tally is open, then try again."
+                "Invoice creation blocked: Tally is not reachable or did not answer "
+                f"({type(exc).__name__}: {exc}), so the ledgers could not be checked. "
+                "Open Tally and retry. No voucher was created."
             ),
         }
     print(ledger_check.get("message"))
@@ -255,27 +269,6 @@ def _create_tally_billing(
             "message": ledger_check.get("message"),
             "missing_ledgers": [m["name"] for m in ledger_check.get("missing") or []],
         }
-
-    if TALLY_VERIFY_LEDGER_DETAILS:
-        try:
-            match_check = check_party_ledger_matches(account_name, bill_to)
-        except (requests.RequestException, RuntimeError) as exc:
-            print(f"Ledger detail check failed: {exc}")
-            return {
-                "success": False,
-                "message": (
-                    f"Could not compare the Tally ledger with Salesforce "
-                    f"({type(exc).__name__}: {exc}). Voucher not created. "
-                    "Check that Tally is open, then try again."
-                ),
-            }
-        print(match_check.get("message"))
-        if not match_check.get("success"):
-            return {
-                "success": False,
-                "message": match_check.get("message"),
-                "ledger_problems": match_check.get("problems") or [],
-            }
 
     print("\nMatching Salesforce codes to Tally stock Part No")
     stock_match = match_line_items_to_tally_stock(line_items)
@@ -441,6 +434,9 @@ def _create_tally_billing(
                 "Tally and convert it to Regular to post it."
             )
 
+        if ledger_warning:
+            success_message = f"{success_message} {ledger_warning}"
+
         if update_callback and not salesforce_updated:
             success_message = (
                 f"{success_message} WARNING: the voucher exists in Tally but "
@@ -454,6 +450,7 @@ def _create_tally_billing(
             "voucher_type": tally_voucher_type,
             "voucher_number": voucher_number,
             "salesforce_updated": salesforce_updated,
+            "address_warnings": parties.get("warnings") or [],
         }
 
     tally_error = extract_tally_error(voucher_response)
@@ -849,8 +846,8 @@ def create_dispatch_invoice(
 @app.get("/check-dispatch-ledgers/{dispatch_id}")
 def check_dispatch_ledgers(dispatch_id: str):
 
-    """Read-only preflight: do this dispatch's ledgers exist in Tally and does the
-    customer ledger match the Salesforce Account? Creates and changes nothing."""
+    """Read-only preflight: runs the same Tally ledger checks as invoice creation
+    (ledgers exist, Billing/Shipping match Salesforce). Changes nothing."""
 
     try:
         dispatch = get_dispatch(dispatch_id)
@@ -859,30 +856,49 @@ def check_dispatch_ledgers(dispatch_id: str):
 
         connection = check_tally_connection()
         if not connection.get("ok"):
-            return {"success": False, "message": connection.get("message")}
+            return {
+                "success": False,
+                "message": (
+                    "Invoice creation would be blocked: "
+                    f"{connection.get('message')}"
+                ),
+            }
 
         account_name = get_dispatch_party_name(dispatch)
         bill_to = get_dispatch_bill_to(dispatch)
         invoice_meta = get_dispatch_invoice_meta(dispatch)
         voucher_type = get_dispatch_voucher_type(dispatch)
 
+        parties = resolve_invoice_parties(account_name, bill_to, invoice_meta)
+        if not parties.get("success"):
+            return {
+                "success": False,
+                "message": parties.get("message"),
+                "problems": parties.get("problems") or [],
+                "missing_ledgers": parties.get("missing") or [],
+            }
+
         ledgers = find_missing_ledgers(
             account_name,
             voucher_type=voucher_type,
-            bill_to=bill_to,
-            invoice_meta=invoice_meta,
+            bill_to=parties["bill_to"],
+            invoice_meta={**invoice_meta, **parties["invoice_meta"]},
         )
-        details = check_party_ledger_matches(account_name, bill_to)
-        problems = []
         if not ledgers.get("success"):
-            problems.append(ledgers.get("message"))
-        if ledgers.get("success") and not details.get("success"):
-            problems.append(details.get("message"))
+            return {
+                "success": False,
+                "message": ledgers.get("message"),
+                "missing_ledgers": [m["name"] for m in ledgers.get("missing") or []],
+            }
         return {
-            "success": not problems,
-            "message": " ".join(problems) or "All ledgers exist and the customer ledger matches Salesforce.",
-            "missing_ledgers": [m["name"] for m in ledgers.get("missing") or []],
-            "ledger_problems": details.get("problems") or [],
+            "success": True,
+            "message": parties.get("warning_message")
+            or "All ledgers exist and Billing/Shipping match the Tally ledgers.",
+            "address_warnings": parties.get("warnings") or [],
+            "invoice_will_use": {
+                "billing": parties["bill_to"],
+                "shipping_address": parties["invoice_meta"],
+            },
         }
     except Exception as e:
         return {

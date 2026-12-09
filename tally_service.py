@@ -32,7 +32,6 @@ from config import (
     TALLY_ROUNDING_LIMIT,
     TALLY_ROUNDING_METHOD,
     TALLY_ENABLE_ROUND_OFF,
-    TALLY_VERIFY_LEDGER_DETAILS,
     TALLY_SGST_LEDGER,
     TALLY_SGST_RATE,
     TALLY_UNIT_NAME,
@@ -1819,6 +1818,8 @@ def _format_postal(value):
 
 
 def _split_address_lines(bill_to):
+    if (bill_to or {}).get("address_lines"):
+        return [str(x) for x in bill_to["address_lines"] if str(x).strip()]
     street = str(bill_to.get("street") or "").strip()
     city = str(bill_to.get("city") or "").strip()
     state = str(bill_to.get("state") or "").strip()
@@ -1969,6 +1970,9 @@ def get_ledger_details(ledger_name):
 <FETCH>StateName</FETCH>
 <FETCH>LedMailingDetails</FETCH>
 <FETCH>LedGSTRegDetails</FETCH>
+<FETCH>IncomeTaxNumber</FETCH>
+<FETCH>MailingName</FETCH>
+<FETCH>CountryName</FETCH>
 </FETCHLIST>
 </DESC>
 </BODY>
@@ -2017,6 +2021,9 @@ def get_ledger_details(ledger_name):
             "pincode": pins[0] if pins else "",
             "state": states[0] if states else "",
             "address": texts("ADDRESS"),
+            "pan": (texts("INCOMETAXNUMBER") or [""])[0],
+            "mailing_name": (texts("MAILINGNAME") or [""])[0],
+            "country": (texts("COUNTRYNAME", "COUNTRYOFRESIDENCE", "COUNTRY") or [""])[0],
         }
 
     return None
@@ -2029,93 +2036,282 @@ def ledger_exists_in_tally(ledger_name):
     return get_ledger_details(ledger_name) is not None
 
 
-def _alnum(value):
-
-    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
-
-
 def _address_tokens(*parts):
 
     text = " ".join(str(p or "") for p in parts).lower()
     return {t for t in re.findall(r"[a-z0-9]+", text) if len(t) >= 3}
 
 
-def check_party_ledger_matches(account_name, bill_to=None):
+# GST state code (first two digits of a GSTIN) -> state name.
+_GST_STATE_CODES = {
+    "01": "Jammu and Kashmir", "02": "Himachal Pradesh", "03": "Punjab",
+    "04": "Chandigarh", "05": "Uttarakhand", "06": "Haryana", "07": "Delhi",
+    "08": "Rajasthan", "09": "Uttar Pradesh", "10": "Bihar", "11": "Sikkim",
+    "12": "Arunachal Pradesh", "13": "Nagaland", "14": "Manipur", "15": "Mizoram",
+    "16": "Tripura", "17": "Meghalaya", "18": "Assam", "19": "West Bengal",
+    "20": "Jharkhand", "21": "Odisha", "22": "Chhattisgarh", "23": "Madhya Pradesh",
+    "24": "Gujarat", "27": "Maharashtra", "29": "Karnataka", "30": "Goa",
+    "31": "Lakshadweep", "32": "Kerala", "33": "Tamil Nadu", "34": "Puducherry",
+    "35": "Andaman and Nicobar Islands", "36": "Telangana", "37": "Andhra Pradesh",
+    "38": "Ladakh",
+}
 
-    """Compare the Salesforce billing details with the Tally ledger (read-only).
+_STATE_ALIASES = {
+    "orissa": "odisha",
+    "pondicherry": "puducherry",
+    "nctofdelhi": "delhi",
+    "newdelhi": "delhi",
+    "jammukashmir": "jammuandkashmir",
+    "andamannicobarislands": "andamanandnicobarislands",
+}
 
-    Checks GSTIN, state, pincode and address. Never writes to Tally. Anything
-    that differs, or is blank in Tally, is listed in the returned message so the
-    right side can be corrected before the voucher is created.
+_GSTIN_RE = re.compile(r"^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+
+
+def _norm_state(value):
+
+    text = str(value or "").lower().replace("&", "and")
+    text = re.sub(r"[^a-z0-9]", "", text)
+    return _STATE_ALIASES.get(text, text)
+
+
+_KNOWN_STATES = {_norm_state(name) for name in _GST_STATE_CODES.values()}
+
+
+def _norm_gstin(value):
+
+    return re.sub(r"[^A-Za-z0-9]", "", str(value or "")).upper()
+
+
+def _compare_party(sf, ledger):
+
+    """Salesforce details vs the Tally ledger, in the order GSTIN, PAN, state,
+    pincode, address. Returns (blockers, mismatches) as plain-language lists.
+
+    blockers   = what Tally itself lacks (no address / no state): the voucher
+                 cannot be built from Tally.
+    mismatches = Salesforce differs from Tally: reported as a warning only; the
+                 invoice uses the Tally values. Never writes to Tally."""
+
+    problems = []
+    blockers = []
+
+    sf_gst = _norm_gstin(sf.get("gstin"))
+    tl_gst = _norm_gstin(ledger.get("gstin"))
+    if sf_gst or tl_gst:
+        if sf_gst != tl_gst:
+            problems.append(
+                f"GSTIN - Salesforce: {sf_gst or '(blank)'}, Tally: {tl_gst or '(blank)'}"
+            )
+        elif not _GSTIN_RE.match(tl_gst):
+            problems.append(f"GSTIN {tl_gst} is not a valid GSTIN")
+
+    gst_ok = bool(tl_gst and _GSTIN_RE.match(tl_gst))
+    expected_pan = tl_gst[2:12] if gst_ok else ""
+    sf_pan = _norm_gstin(sf.get("pan"))
+    tl_pan = _norm_gstin(ledger.get("pan"))
+    if expected_pan:
+        if sf_pan and sf_pan != expected_pan:
+            problems.append(
+                f"PAN - Salesforce: {sf_pan}, but the GSTIN contains PAN {expected_pan}"
+            )
+        if tl_pan and tl_pan != expected_pan:
+            problems.append(
+                f"PAN - Tally: {tl_pan}, but the GSTIN contains PAN {expected_pan}"
+            )
+    elif sf_pan and tl_pan and sf_pan != tl_pan:
+        problems.append(f"PAN - Salesforce: {sf_pan}, Tally: {tl_pan}")
+
+    sf_state = str(sf.get("state") or "").strip()
+    tl_state = str(ledger.get("state") or "").strip()
+    if not tl_state:
+        blockers.append("State is not saved on the Tally ledger")
+    elif _norm_state(sf_state) != _norm_state(tl_state):
+        problems.append(
+            f"State - Salesforce: {sf_state or '(blank)'}, Tally: {tl_state}"
+        )
+    if gst_ok and tl_state and _norm_state(tl_state) in _KNOWN_STATES:
+        code_state = _GST_STATE_CODES.get(tl_gst[:2])
+        if code_state and _norm_state(code_state) != _norm_state(tl_state):
+            problems.append(
+                f"State - Tally state '{tl_state}' does not match the GSTIN state "
+                f"code {tl_gst[:2]} ({code_state})"
+            )
+
+    sf_pin = re.sub(r"\D", "", _format_postal(sf.get("postal")))
+    tl_pin = re.sub(r"\D", "", ledger.get("pincode") or "")
+    if sf_pin != tl_pin and (sf_pin or tl_pin):
+        problems.append(
+            f"Pincode - Salesforce: {sf_pin or '(blank)'}, Tally: {tl_pin or '(blank)'}"
+        )
+
+    sf_text = ", ".join(
+        p for p in (str(sf.get("street") or "").strip(), str(sf.get("city") or "").strip()) if p
+    )
+    tl_text = ", ".join(ledger.get("address") or [])
+    sf_tokens = _address_tokens(sf_text)
+    tl_tokens = _address_tokens(tl_text)
+    if not tl_tokens:
+        blockers.append("Address is not saved on the Tally ledger")
+    elif not sf_tokens:
+        problems.append(f"Address - Salesforce: (blank), Tally: '{tl_text}'")
+    else:
+        overlap = len(sf_tokens & tl_tokens) / min(len(sf_tokens), len(tl_tokens))
+        if overlap < 0.6:
+            problems.append(f"Address - Salesforce: '{sf_text}', Tally: '{tl_text}'")
+
+    return blockers, problems
+
+
+def _tally_party(ledger, sf):
+
+    """The party exactly as Tally stores it (used for the voucher)."""
+
+    tl_gst = _norm_gstin(ledger.get("gstin"))
+    address_text = ", ".join(ledger.get("address") or []).lower()
+    sf_city = str(sf.get("city") or "").strip()
+    # City is only used for the "place"/destination text. It is taken from
+    # Salesforce only when Tally's own address contains it.
+    city = sf_city if sf_city and sf_city.lower() in address_text else ""
+    return {
+        "name": ledger.get("mailing_name") or ledger.get("name"),
+        "address_lines": list(ledger.get("address") or []),
+        "city": city,
+        "state": ledger.get("state"),
+        "country": ledger.get("country") or "India",
+        "postal": re.sub(r"\D", "", ledger.get("pincode") or ""),
+        "gstin": tl_gst,
+        "pan": _norm_gstin(ledger.get("pan")) or (tl_gst[2:12] if len(tl_gst) == 15 else ""),
+    }
+
+
+def resolve_invoice_parties(account_name, bill_to=None, invoice_meta=None):
+
+    """Read the customer's Billing and Shipping ledgers from Tally, compare them
+    with Salesforce and return the Tally details to print on the invoice.
+
+    Tally is only read. Billing = the ledger of the Account; Shipping = the ledger
+    of the Opportunity's Shipping Account (or the billing ledger when "Same as
+    Billing Address" is ticked). A missing ledger, or a ledger with no address or
+    state, blocks the voucher. A Salesforce/Tally mismatch does NOT block: the
+    Tally details are used and the mismatch is returned as a warning. Raises requests.RequestException / RuntimeError when Tally cannot be
+    read, so a Tally outage is never mistaken for a missing ledger.
     """
 
     bill_to = bill_to or {}
-    name = str(account_name or "").strip()
-    ledger = get_ledger_details(name)
+    invoice_meta = invoice_meta or {}
+    bill_name = str(account_name or "").strip()
+    same = invoice_meta.get("shipping_same_as_billing", True)
+    ship_name = bill_name if same else str(invoice_meta.get("consignee") or "").strip()
 
-    if ledger is None:
+    sf_ship = {
+        "gstin": invoice_meta.get("shipping_gstin"),
+        "pan": invoice_meta.get("shipping_pan"),
+        "state": invoice_meta.get("shipping_state"),
+        "postal": invoice_meta.get("shipping_postal"),
+        "street": invoice_meta.get("shipping_street"),
+        "city": invoice_meta.get("shipping_city"),
+    }
+
+    missing = []
+    block_sections = []
+    warn_sections = []
+
+    if not same and not ship_name:
         return {
             "success": False,
+            "missing": [],
+            "problems": ["Shipping Address account is not selected"],
+            "warnings": [],
             "message": (
-                f"Ledger not found in Tally: '{name}' (Party (customer) ledger). "
-                "Create it in Tally with the same name as the Salesforce Account, "
-                "then try again. Voucher not created."
+                "Invoice creation blocked: 'Same as Billing Address' is not ticked "
+                "on the Opportunity but no Shipping Address account is selected. "
+                "Select the shipping Account (or tick Same as Billing Address) in "
+                "Salesforce and retry. No voucher was created."
             ),
-            "problems": [f"Ledger '{name}' not found"],
         }
 
-    problems = []
+    bill_ledger = get_ledger_details(bill_name)
+    if bill_ledger is None:
+        missing.append(f"'{bill_name}' (billing)")
+    else:
+        blockers, found = _compare_party(bill_to, bill_ledger)
+        if blockers:
+            block_sections.append(f"Billing (ledger '{bill_ledger['name']}'): " + "; ".join(blockers))
+        if found:
+            warn_sections.append(f"Billing (Account '{bill_ledger['name']}'): " + "; ".join(found))
 
-    sf_gst = re.sub(r"[^A-Za-z0-9]", "", str(bill_to.get("gstin") or "")).upper()
-    tl_gst = re.sub(r"[^A-Za-z0-9]", "", ledger.get("gstin") or "").upper()
-    if sf_gst and sf_gst != tl_gst:
-        problems.append(
-            f"GST number: Salesforce = {sf_gst}, Tally = {tl_gst or '(not set)'}"
-        )
-
-    sf_state = str(bill_to.get("state") or "").strip()
-    if sf_state and _alnum(sf_state) != _alnum(ledger.get("state")):
-        problems.append(
-            f"State: Salesforce = {sf_state}, Tally = {ledger.get('state') or '(not set)'}"
-        )
-
-    sf_pin = _format_postal(bill_to.get("postal"))
-    tl_pin = re.sub(r"\D", "", ledger.get("pincode") or "")
-    if sf_pin and re.sub(r"\D", "", sf_pin) != tl_pin:
-        problems.append(
-            f"Pincode: Salesforce = {sf_pin}, Tally = {tl_pin or '(not set)'}"
-        )
-
-    sf_tokens = _address_tokens(bill_to.get("street"), bill_to.get("city"))
-    tl_text = ", ".join(ledger.get("address") or [])
-    tl_tokens = _address_tokens(tl_text)
-    if sf_tokens:
-        if not tl_tokens:
-            problems.append(
-                "Address: Salesforce has an address but Tally has none on this ledger"
-            )
+    if same:
+        ship_ledger = bill_ledger
+    else:
+        ship_ledger = get_ledger_details(ship_name)
+        if ship_ledger is None:
+            missing.append(f"'{ship_name}' (shipping)")
         else:
-            overlap = len(sf_tokens & tl_tokens) / min(len(sf_tokens), len(tl_tokens))
-            if overlap < 0.6:
-                sf_text = ", ".join(
-                    p for p in (bill_to.get("street"), bill_to.get("city")) if p
+            blockers, found = _compare_party(sf_ship, ship_ledger)
+            if blockers:
+                block_sections.append(
+                    f"Shipping (ledger '{ship_ledger['name']}'): " + "; ".join(blockers)
                 )
-                problems.append(
-                    f"Address: Salesforce = '{sf_text}', Tally = '{tl_text}'"
+            if found:
+                warn_sections.append(
+                    f"Shipping (Account '{ship_ledger['name']}'): " + "; ".join(found)
                 )
 
-    if not problems:
-        return {"success": True, "message": "Ledger details match Salesforce.", "problems": []}
+    parts = []
+    if missing:
+        parts.append(
+            "customer ledger not found in Tally: " + ", ".join(missing)
+            + ". Create the ledger in Tally with exactly the same name as the "
+            "Salesforce Account"
+        )
+    if block_sections:
+        parts.append(
+            "the Tally ledger is incomplete: " + " | ".join(block_sections)
+            + ". Add it in the ledger in Tally"
+        )
+
+    if parts:
+        return {
+            "success": False,
+            "missing": missing,
+            "problems": missing + block_sections,
+            "warnings": warn_sections,
+            "message": "Invoice creation blocked: " + ". ".join(parts) + " and retry. No voucher was created.",
+        }
+
+    warning = ""
+    if warn_sections:
+        warning = (
+            "WARNING: the Salesforce address details do not match the Tally ledger. "
+            + " | ".join(warn_sections)
+            + ". The invoice was created with the Tally ledger details. Please "
+            "correct the Account address in Salesforce to match Tally."
+        )
 
     return {
-        "success": False,
-        "problems": problems,
-        "message": (
-            f"Ledger '{ledger['name']}' in Tally does not match the Salesforce "
-            "Account: " + "; ".join(problems) + ". Correct the Account in "
-            "Salesforce or the ledger in Tally so they agree, then try again. "
-            "Nothing was changed in Tally. Voucher not created."
-        ),
+        "success": True,
+        "missing": [],
+        "problems": [],
+        "warnings": warn_sections,
+        "warning_message": warning,
+        "message": warning or "Billing and shipping details match the Tally ledgers.",
+        "bill_to": _tally_party(bill_ledger, bill_to),
+        "invoice_meta": _ship_meta_from_tally(_tally_party(ship_ledger, sf_ship), ship_ledger),
+    }
+
+
+def _ship_meta_from_tally(party, ledger):
+
+    return {
+        "consignee": party["name"],
+        "shipping_street": None,
+        "shipping_city": party["city"],
+        "shipping_state": party["state"],
+        "shipping_country": party["country"],
+        "shipping_postal": party["postal"],
+        "shipping_gstin": party["gstin"],
+        "shipping_address_lines": party["address_lines"],
     }
 
 
@@ -2166,9 +2362,9 @@ def find_missing_ledgers(account_name, voucher_type=None, bill_to=None, invoice_
         "success": False,
         "missing": missing,
         "message": (
-            f"Ledger not found in Tally: {listed}. Create it in Tally with the "
-            "same name, then try again. This app does not create or update "
-            "ledgers. Voucher not created."
+            f"Invoice creation blocked: ledger not found in Tally: {listed}. "
+            "Create it in Tally with exactly this name and retry. This app does "
+            "not create or update ledgers. No voucher was created."
         ),
     }
 
@@ -2485,6 +2681,7 @@ def create_sales_voucher(
         "state": invoice_meta.get("shipping_state"),
         "country": invoice_meta.get("shipping_country"),
         "postal": invoice_meta.get("shipping_postal"),
+        "address_lines": invoice_meta.get("shipping_address_lines"),
     }
     ship_street = str(ship_to.get("street") or "").strip()
     ship_city = str(ship_to.get("city") or "").strip()

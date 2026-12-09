@@ -204,18 +204,6 @@ DISPATCH_TALLY_VOUCHER_NUMBER_FIELD = "Tally_Voucher_Number__c"
 # Off by default: set TALLY_TRACK_VOUCHER_STATE=true only after both fields exist
 # in that org (otherwise the extra write fails; the voucher itself is unaffected).
 DISPATCH_TALLY_MASTER_ID_FIELD = "Tally_Voucher_Master_ID__c"
-
-# Before a voucher is created, the customer's Tally ledger (GST, state, pincode,
-# address) is compared with the Salesforce Account. Any difference stops the
-# voucher with a message saying what to correct. Nothing is ever written to the
-# ledger. On by default; TALLY_VERIFY_LEDGER_DETAILS=false skips the comparison
-# (the ledger must still exist).
-TALLY_VERIFY_LEDGER_DETAILS = os.getenv("TALLY_VERIFY_LEDGER_DETAILS", "true").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
 DISPATCH_TALLY_VOUCHER_STATUS_FIELD = "Tally_Voucher_Status__c"
 TALLY_TRACK_VOUCHER_STATE = os.getenv("TALLY_TRACK_VOUCHER_STATE", "false").strip().lower() in (
     "1",
