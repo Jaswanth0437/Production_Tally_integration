@@ -711,14 +711,6 @@ def _enrich_dispatch_line_from_order_manage(
     quantity = float(order_line.get("quantity") or 0)
     unit_price = float(order_line.get("unit_price") or 0)
 
-    if str(order_line.get("name") or "").strip().upper() == "PVC":
-        # PVC: the dispatch line quantity (Total_Bundles__c) is the pieces
-        # actually dispatched. Keep it (a partial dispatch must not bill
-        # the full order quantity); only the rate comes from the order line.
-        dispatched = float(line.get("quantity") or 0)
-        if dispatched:
-            quantity = dispatched
-
     if not quantity:
         quantity = float(line.get("quantity") or 0)
 
