@@ -1436,11 +1436,30 @@ def _build_line_inventory_xml(
 """
 
 
+_PVC_CODE_SEQUENCE_RE = re.compile(r"-\d+$")
+
+
+def strip_pvc_sequence_suffix(item):
+
+    """PVC order lines carry a per-line sequence on the Part No
+    (P202578DK-ELDKMA-110, ...-109) but Tally stocks only the base Part No
+    (P202578DK-ELDKMA). Strip the trailing -<digits> for the PVC family only."""
+
+    family = str(item.get("name") or "").strip().upper()
+    code = str(item.get("code") or "").strip()
+    if family != "PVC" or not code:
+        return item
+    base = _PVC_CODE_SEQUENCE_RE.sub("", code)
+    if not base or base == code:
+        return item
+    return {**item, "code": base}
+
+
 def consolidate_line_items(line_items):
 
     merged = {}
 
-    for item in [_normalize_line_item(item) for item in line_items]:
+    for item in [strip_pvc_sequence_suffix(_normalize_line_item(item)) for item in line_items]:
         key = (
             item.get("code", ""),
             float(item.get("unit_price") or 0),
@@ -1979,6 +1998,9 @@ def get_ledger_details(ledger_name):
 </ENVELOPE>"""
 
     text = _sanitize_tally_xml(_tally_post(xml).text)
+
+    if "Could not find" in text:
+        return None
 
     if "<ENVELOPE" not in text and "<RESPONSE" not in text:
         # Not a Tally reply (e.g. an ngrok error page): unknown, not "missing".

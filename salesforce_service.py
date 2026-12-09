@@ -290,6 +290,8 @@ ORDER_MANAGE_PRODUCT_FIELDS = {
         ORDER_MANAGE_FIXIT_RATE_FIELD,
         None,
     ),
+    # PVC (all brands): order qty in pieces and rate per piece.
+    "PVC": ("PVC_Qty__c", "PVC_Price_Per_Qty__c", None),
     "Sarvesh PVC": (ORDER_MANAGE_REQUIRED_STOCK_FIELD, None, None),
     "Cheran PVC": (ORDER_MANAGE_REQUIRED_STOCK_FIELD, None, None),
 }
@@ -567,6 +569,9 @@ def _order_manage_query_fields():
            Wall_Panel_PVC_Color__c,
            Wall_Panel_WPC_Type__c,
            Wall_Panel_WPC_Design__c,
+           PVC_Qty__c,
+           PVC_Price_Per_Qty__c,
+           Qty_in_Bundle__c,
            UPVC_Qty__c,
            UPVC_Price_per_Qty__c,
            UPVC_Price__c,
@@ -707,6 +712,14 @@ def _enrich_dispatch_line_from_order_manage(
     quantity = float(order_line.get("quantity") or 0)
     unit_price = float(order_line.get("unit_price") or 0)
 
+    if str(order_line.get("name") or "").strip().upper() == "PVC":
+        # PVC: dispatched bundles x pieces per bundle (a partial dispatch
+        # must not bill the full order quantity).
+        per_bundle = float(order_line.get("qty_in_bundle") or 0)
+        bundles = float(line.get("quantity") or 0)
+        if per_bundle and bundles:
+            quantity = bundles * per_bundle
+
     if not quantity:
         quantity = float(line.get("quantity") or 0)
 
@@ -798,6 +811,11 @@ def _normalize_order_manage_line(record, opportunity_family=None):
 
     total_price = total_field_value
 
+    if family == "WPC":
+        # WPC_Rate__c is the per-piece rate, not a line total: always bill
+        # quantity x rate (computed below).
+        total_price = None
+
     if not quantity:
         return None
 
@@ -820,6 +838,10 @@ def _normalize_order_manage_line(record, opportunity_family=None):
         "unit_price": unit_price or 0,
         "total_price": total_price,
     }
+
+    if str(family or "").strip().upper() == "PVC":
+        # Pieces per bundle: dispatch lines carry bundles, Tally needs pieces.
+        line["qty_in_bundle"] = record.get("Qty_in_Bundle__c")
 
     # Weight per piece (kg) for the Tally Weight / Total / Rate Per Kgs columns.
     weight_families = {
