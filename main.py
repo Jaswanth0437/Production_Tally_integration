@@ -242,6 +242,8 @@ def _create_tally_billing(
     # A Salesforce/Tally mismatch does not block: the invoice uses the Tally
     # details and the warning below is added to the result.
     ledger_warning = parties.get("warning_message") or ""
+    # Use the ledger name exactly as Tally has it (the Salesforce spelling may differ).
+    account_name = parties.get("party_ledger_name") or account_name
     bill_to = parties["bill_to"]
     invoice_meta = {**(invoice_meta or {}), **parties["invoice_meta"]}
 
@@ -879,7 +881,7 @@ def check_dispatch_ledgers(dispatch_id: str):
             }
 
         ledgers = find_missing_ledgers(
-            account_name,
+            parties.get("party_ledger_name") or account_name,
             voucher_type=voucher_type,
             bill_to=parties["bill_to"],
             invoice_meta={**invoice_meta, **parties["invoice_meta"]},

@@ -2058,6 +2058,97 @@ def ledger_exists_in_tally(ledger_name):
     return get_ledger_details(ledger_name) is not None
 
 
+_LEDGER_INDEX = {"at": 0.0, "names": []}
+_LEDGER_INDEX_TTL = 60.0
+
+
+def _norm_ledger_name(value):
+
+    """Name key used to match a Salesforce name to a Tally ledger: accents,
+    case, spacing and punctuation are ignored ("Shiva Décor" == "Shiva Decor")."""
+
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.casefold().replace("&", "and")
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def _list_ledger_names():
+
+    """All ledger names in Tally (read-only, cached for a minute)."""
+
+    import html
+    import time
+
+    now = time.time()
+    if _LEDGER_INDEX["names"] and now - _LEDGER_INDEX["at"] < _LEDGER_INDEX_TTL:
+        return _LEDGER_INDEX["names"]
+
+    static = _tally_static_variables("<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>")
+    xml = f"""<ENVELOPE>
+<HEADER>
+<VERSION>1</VERSION>
+<TALLYREQUEST>Export</TALLYREQUEST>
+<TYPE>Collection</TYPE>
+<ID>LedNameList</ID>
+</HEADER>
+<BODY>
+<DESC>
+{static}
+<TDL>
+<TDLMESSAGE>
+<COLLECTION NAME="LedNameList" ISMODIFY="No">
+<TYPE>Ledger</TYPE>
+<FETCH>Name</FETCH>
+</COLLECTION>
+</TDLMESSAGE>
+</TDL>
+</DESC>
+</BODY>
+</ENVELOPE>"""
+
+    text = _sanitize_tally_xml(_tally_post(xml).text)
+    if "<ENVELOPE" not in text:
+        raise RuntimeError("Tally did not return the ledger list.")
+
+    names = [html.unescape(n) for n in re.findall(r'<LEDGER NAME="([^"]+)"', text)]
+    if not names:
+        names = [html.unescape(n) for n in re.findall(r"<NAME[^>]*>([^<]+)</NAME>", text)]
+    _LEDGER_INDEX["names"] = names
+    _LEDGER_INDEX["at"] = now
+    return names
+
+
+def find_ledger(name):
+
+    """Find the Tally ledger for a Salesforce name (read-only).
+
+    Returns {"ledger": details or None, "exact": bool, "ambiguous": [names]}.
+    Exact name first; otherwise the single ledger whose name matches ignoring
+    accents/case/spacing. Several matches are reported, not guessed."""
+
+    wanted = str(name or "").strip()
+    ledger = get_ledger_details(wanted)
+    if ledger is not None:
+        return {"ledger": ledger, "exact": True, "ambiguous": []}
+
+    key = _norm_ledger_name(wanted)
+    if not key:
+        return {"ledger": None, "exact": False, "ambiguous": []}
+
+    matches = sorted({n for n in _list_ledger_names() if _norm_ledger_name(n) == key})
+    if len(matches) == 1:
+        ledger = get_ledger_details(matches[0])
+        if ledger is not None:
+            return {"ledger": ledger, "exact": False, "ambiguous": []}
+    if len(matches) > 1:
+        return {"ledger": None, "exact": False, "ambiguous": matches}
+    return {"ledger": None, "exact": False, "ambiguous": []}
+
+
+
 def _address_tokens(*parts):
 
     text = " ".join(str(p or "") for p in parts).lower()
@@ -2253,11 +2344,21 @@ def resolve_invoice_parties(account_name, bill_to=None, invoice_meta=None):
             ),
         }
 
-    bill_ledger = get_ledger_details(bill_name)
-    if bill_ledger is None:
+    bill_found = find_ledger(bill_name)
+    bill_ledger = bill_found["ledger"]
+    if bill_found["ambiguous"]:
+        block_sections.append(
+            f"Billing '{bill_name}' matches several Tally ledgers: "
+            + ", ".join(f"'{n}'" for n in bill_found["ambiguous"])
+        )
+    elif bill_ledger is None:
         missing.append(f"'{bill_name}' (billing)")
     else:
         blockers, found = _compare_party(bill_to, bill_ledger)
+        if not bill_found["exact"]:
+            found = [
+                f"Name - Salesforce: '{bill_name}', Tally ledger: '{bill_ledger['name']}'"
+            ] + found
         if blockers:
             block_sections.append(f"Billing (ledger '{bill_ledger['name']}'): " + "; ".join(blockers))
         if found:
@@ -2266,11 +2367,21 @@ def resolve_invoice_parties(account_name, bill_to=None, invoice_meta=None):
     if same:
         ship_ledger = bill_ledger
     else:
-        ship_ledger = get_ledger_details(ship_name)
-        if ship_ledger is None:
+        ship_found = find_ledger(ship_name)
+        ship_ledger = ship_found["ledger"]
+        if ship_found["ambiguous"]:
+            block_sections.append(
+                f"Shipping '{ship_name}' matches several Tally ledgers: "
+                + ", ".join(f"'{n}'" for n in ship_found["ambiguous"])
+            )
+        elif ship_ledger is None:
             missing.append(f"'{ship_name}' (shipping)")
         else:
             blockers, found = _compare_party(sf_ship, ship_ledger)
+            if not ship_found["exact"]:
+                found = [
+                    f"Name - Salesforce: '{ship_name}', Tally ledger: '{ship_ledger['name']}'"
+                ] + found
             if blockers:
                 block_sections.append(
                     f"Shipping (ledger '{ship_ledger['name']}'): " + "; ".join(blockers)
@@ -2305,10 +2416,11 @@ def resolve_invoice_parties(account_name, bill_to=None, invoice_meta=None):
     warning = ""
     if warn_sections:
         warning = (
-            "WARNING: the Salesforce address details do not match the Tally ledger. "
+            "WARNING: the Salesforce details (name/address) do not match the Tally "
+            "ledger. "
             + " | ".join(warn_sections)
             + ". The invoice was created with the Tally ledger details. Please "
-            "correct the Account address in Salesforce to match Tally."
+            "correct the Account name/address in Salesforce to match Tally."
         )
 
     return {
@@ -2318,6 +2430,7 @@ def resolve_invoice_parties(account_name, bill_to=None, invoice_meta=None):
         "warnings": warn_sections,
         "warning_message": warning,
         "message": warning or "Billing and shipping details match the Tally ledgers.",
+        "party_ledger_name": bill_ledger["name"],
         "bill_to": _tally_party(bill_ledger, bill_to),
         "invoice_meta": _ship_meta_from_tally(_tally_party(ship_ledger, sf_ship), ship_ledger),
     }
