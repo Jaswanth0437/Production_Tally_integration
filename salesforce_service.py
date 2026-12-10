@@ -999,34 +999,62 @@ def get_dispatch_voucher_type(dispatch):
     return str((dispatch or {}).get(DISPATCH_VOUCHER_TYPE_FIELD) or "").strip()
 
 
-def get_dispatch_discount_percent(dispatch):
+def _get_dispatch_quote(dispatch):
+
+    """The quote that prices this dispatch: the newest Approved quote of the
+    Opportunity, else the newest quote. Read-only. None when there is no quote."""
 
     opportunity_id = (dispatch or {}).get(DISPATCH_OPPORTUNITY_FIELD)
     if not opportunity_id:
-        return 0.0
+        return None
 
     query = f"""
-    SELECT {QUOTE_DISCOUNT_FIELD}
+    SELECT {QUOTE_DISCOUNT_FIELD}, Cash_Discount__c, Include_Cash_Discount__c,
+           Quotation_Status__c
     FROM {QUOTE_OBJECT}
     WHERE {QUOTE_OPPORTUNITY_FIELD} = '{opportunity_id}'
     ORDER BY CreatedDate DESC
-    LIMIT 1
+    LIMIT 25
     """
 
     try:
         records = _run_query(query)
     except ValueError:
-        return 0.0
+        return None
 
     if not records:
-        return 0.0
+        return None
 
-    value = records[0].get(QUOTE_DISCOUNT_FIELD)
+    for record in records:
+        if str(record.get("Quotation_Status__c") or "").strip() == "Quote Approved":
+            return record
+    return records[0]
+
+
+def _percent(value):
 
     try:
         return float(value) if value not in (None, "") else 0.0
     except (TypeError, ValueError):
         return 0.0
+
+
+def get_dispatch_discount_percent(dispatch):
+
+    quote = _get_dispatch_quote(dispatch)
+    return _percent((quote or {}).get(QUOTE_DISCOUNT_FIELD))
+
+
+def get_dispatch_cash_discount_percent(dispatch):
+
+    """Cash discount % of the quote, only when "Include Cash Discount" is ticked
+    (the same rule the quote PDF uses). 0 when not applicable."""
+
+    quote = _get_dispatch_quote(dispatch) or {}
+    if not quote.get("Include_Cash_Discount__c"):
+        return 0.0
+    percent = _percent(quote.get("Cash_Discount__c"))
+    return percent if percent > 0 else 0.0
 
 
 def _dispatch_select_fields():

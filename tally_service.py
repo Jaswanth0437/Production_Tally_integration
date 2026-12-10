@@ -788,7 +788,37 @@ def _normalize_line_item(line_item):
     return normalized
 
 
-def _apply_discount_to_line_items(line_items, discount_percent):
+def _apply_cash_discount(line_items, cash_discount_percent):
+
+    """Take the quote's cash discount off every line, with no Disc % shown in
+    Tally: the line carries the net amount and the net rate per Nos. Same order
+    as the quote: discount first, then GST on the net."""
+
+    cash = float(cash_discount_percent or 0)
+    if cash <= 0:
+        return line_items
+
+    net = []
+    for item in line_items:
+        item = {**item}
+        quantity = float(item.get("quantity") or 0)
+        total = round(float(item.get("total_price") or 0) * (1 - cash / 100), 2)
+        item["total_price"] = total
+        if quantity:
+            item["unit_price"] = round(total / quantity, 2)
+        item.pop("discount_percent", None)
+        net.append(item)
+    return net
+
+
+def _apply_discount_to_line_items(line_items, discount_percent, cash_discount_percent=0):
+
+    return _apply_cash_discount(
+        _apply_quote_discount(line_items, discount_percent), cash_discount_percent
+    )
+
+
+def _apply_quote_discount(line_items, discount_percent):
 
     discount_percent = float(discount_percent or 0)
     if not discount_percent:
@@ -2576,6 +2606,7 @@ def create_sales_voucher(
     voucher_type=None,
     created_by=None,
     discount_percent=0,
+    cash_discount_percent=0,
 ):
 
 
@@ -2614,7 +2645,7 @@ def create_sales_voucher(
     if line_items:
         normalized_items = [_normalize_line_item(item) for item in line_items]
         normalized_items = _apply_discount_to_line_items(
-            normalized_items, discount_percent
+            normalized_items, discount_percent, cash_discount_percent
         )
         multi_rate_codes = multi_rate_product_codes(normalized_items)
         # Prefer godown already resolved in main (warehouse → Tally). Fallback resolves again.

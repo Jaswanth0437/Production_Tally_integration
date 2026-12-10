@@ -20,6 +20,7 @@ from salesforce_service import (
     get_access_token,
     get_dispatch,
     get_dispatch_bill_to,
+    get_dispatch_cash_discount_percent,
     get_dispatch_discount_percent,
     get_dispatch_invoice_meta,
     get_dispatch_line_items,
@@ -174,6 +175,7 @@ def _create_tally_billing(
     created_by=None,
     discount_percent=0,
     state_callback=None,
+    cash_discount_percent=0,
 ):
 
     print("\n" + "=" * 70)
@@ -187,6 +189,8 @@ def _create_tally_billing(
         print(f"Created By  : {created_by}")
     if discount_percent:
         print(f"Discount  : {discount_percent}%")
+    if cash_discount_percent:
+        print(f"Cash Discount : {cash_discount_percent}% (taken off the net amount)")
     print("=" * 70)
 
     connection = check_tally_connection()
@@ -328,6 +332,7 @@ def _create_tally_billing(
             voucher_type=voucher_type,
             created_by=created_by,
             discount_percent=discount_percent,
+            cash_discount_percent=cash_discount_percent,
         )
     except requests.RequestException as exc:
         # Tally may have received and even saved the voucher before the reply
@@ -743,6 +748,7 @@ def create_dispatch_invoice(
 
         line_items = get_dispatch_line_items(dispatch["Id"], dispatch)
         discount_percent = get_dispatch_discount_percent(dispatch)
+        cash_discount_percent = get_dispatch_cash_discount_percent(dispatch)
 
         if not line_items:
             return {
@@ -814,6 +820,7 @@ def create_dispatch_invoice(
             voucher_type=voucher_type,
             created_by=resolved_created_by,
             discount_percent=discount_percent,
+            cash_discount_percent=cash_discount_percent,
             state_callback=(
                 (lambda master_id=None, status=None: update_dispatch_voucher_state(
                     dispatch_id, master_id=master_id, status=status
