@@ -535,7 +535,31 @@ def _build_line_accounting_allocations(
 </ACCOUNTINGALLOCATIONS.LIST>"""
 
 
-def _build_tax_ledger_entries(taxable_amount, bill_to, invoice_view=False):
+def _line_tax(line_amounts, taxable_amount, rate):
+
+    """Tax for one GST head, worked out the way Tally does it: on each stock
+    line, rounded to the paisa (half up), then added up. Sending exactly this
+    figure keeps the voucher equal to Tally's own calculation, so Tally shows
+    no "Tax amount does not match" warning. Without line amounts it falls back
+    to the tax on the whole taxable amount."""
+
+    from decimal import Decimal, ROUND_HALF_UP
+
+    cent = Decimal("0.01")
+    rate = Decimal(str(rate))
+    if line_amounts:
+        return float(
+            sum(
+                (Decimal(str(amount)) * rate / 100).quantize(cent, rounding=ROUND_HALF_UP)
+                for amount in line_amounts
+            )
+        )
+    return float(
+        (Decimal(str(taxable_amount)) * rate / 100).quantize(cent, rounding=ROUND_HALF_UP)
+    )
+
+
+def _build_tax_ledger_entries(taxable_amount, bill_to, invoice_view=False, line_amounts=None):
 
     if not TALLY_ENABLE_GST or taxable_amount <= 0:
         return "", taxable_amount
@@ -543,8 +567,8 @@ def _build_tax_ledger_entries(taxable_amount, bill_to, invoice_view=False):
     ledger_tag = "LEDGERENTRIES.LIST" if invoice_view else "ALLLEDGERENTRIES.LIST"
 
     if _is_intra_state_sale(bill_to):
-        cgst = round(taxable_amount * float(TALLY_CGST_RATE) / 100, 2)
-        sgst = round(taxable_amount * float(TALLY_SGST_RATE) / 100, 2)
+        cgst = _line_tax(line_amounts, taxable_amount, TALLY_CGST_RATE)
+        sgst = _line_tax(line_amounts, taxable_amount, TALLY_SGST_RATE)
         party_total = round(taxable_amount + cgst + sgst, 2)
         cgst_duty = ""
         sgst_duty = ""
@@ -578,7 +602,7 @@ def _build_tax_ledger_entries(taxable_amount, bill_to, invoice_view=False):
 """
         return tax_entries, party_total
 
-    igst = round(taxable_amount * float(TALLY_IGST_RATE) / 100, 2)
+    igst = _line_tax(line_amounts, taxable_amount, TALLY_IGST_RATE)
     party_total = round(taxable_amount + igst, 2)
     duty_tag = ""
     if invoice_view:
@@ -2715,12 +2739,16 @@ def create_sales_voucher(
         and bool(normalized_items)
     )
 
+    line_amounts = [item["total_price"] for item in normalized_items] or None
+
     if invoice_view:
         tax_ledger_entries, party_total = _build_tax_ledger_entries(
-            taxable_amount, tax_party, invoice_view=True
+            taxable_amount, tax_party, invoice_view=True, line_amounts=line_amounts
         )
     else:
-        tax_ledger_entries, party_total = _build_tax_ledger_entries(taxable_amount, tax_party)
+        tax_ledger_entries, party_total = _build_tax_ledger_entries(
+            taxable_amount, tax_party, line_amounts=line_amounts
+        )
 
     round_off_entries = ""
     if TALLY_ENABLE_ROUND_OFF:
