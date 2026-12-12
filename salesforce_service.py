@@ -1209,9 +1209,29 @@ def get_dispatch_line_items(dispatch_id, dispatch=None):
     )
 
 
+# The Tally invoice is built from the Opportunity's Order Line Items only.
+# Scanned Dispatch_Line_Item__c rows are ignored. Set True to restore the old
+# behaviour (scanned lines first, order lines only as the fallback).
+USE_SCANNED_DISPATCH_LINES = False
+
+
 def _get_dispatch_line_items(dispatch_id, dispatch):
 
     product_family = _get_opportunity_product_family(dispatch)
+
+    records = []
+    if USE_SCANNED_DISPATCH_LINES:
+        records = _query_scanned_dispatch_lines(dispatch_id)
+
+    line_items = [
+        _normalize_dispatch_line(record, product_family=product_family)
+        for record in records
+    ]
+
+    return _finish_dispatch_line_items(line_items, dispatch, product_family)
+
+
+def _query_scanned_dispatch_lines(dispatch_id):
 
     query = f"""
     SELECT Id,
@@ -1231,14 +1251,12 @@ def _get_dispatch_line_items(dispatch_id, dispatch):
     """
 
     try:
-        records = _run_query(query)
+        return _run_query(query)
     except requests.HTTPError:
-        records = []
+        return []
 
-    line_items = [
-        _normalize_dispatch_line(record, product_family=product_family)
-        for record in records
-    ]
+
+def _finish_dispatch_line_items(line_items, dispatch, product_family):
 
     if line_items:
         opportunity_id = (dispatch or {}).get(DISPATCH_OPPORTUNITY_FIELD)
