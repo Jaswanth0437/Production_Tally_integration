@@ -2919,8 +2919,8 @@ def create_sales_voucher(
     # Destination -> BASICFINALDESTINATION
     # Terms of Delivery / Freight -> BASICORDERTERMS
     transport_tags = ""
-    if dispatch_from_name:
-        transport_tags += f"<BASICSHIPPEDBY>{dispatch_from_name}</BASICSHIPPEDBY>\n"
+    # "Dispatched through" (BASICSHIPPEDBY) is intentionally left empty: the
+    # warehouse name is not wanted there. DISPATCHFROM* e-way details stay.
     if vehicle_number:
         transport_tags += f"<BASICSHIPVESSELNO>{vehicle_number}</BASICSHIPVESSELNO>\n"
     if destination_value:
