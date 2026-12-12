@@ -2831,11 +2831,32 @@ def create_sales_voucher(
 <ADDRESS.LIST TYPE="String">
 {buyer_address_xml}
 </ADDRESS.LIST>"""
-    if buyer_address:
-        buyer_tags += f"""
-<BASICBUYERADDRESS.LIST TYPE="String">
-<BASICBUYERADDRESS>{buyer_address}</BASICBUYERADDRESS>
-</BASICBUYERADDRESS.LIST>"""
+    # Party Details shows BASICBUYERADDRESS.LIST as the Consignee (Ship to) address,
+    # one <BASICBUYERADDRESS> per line (verified on a Tally test company). Use the
+    # shipping address lines; fall back to the billing lines when none are set.
+    ship_block_lines = []
+    if any(
+        invoice_meta.get(k)
+        for k in ("shipping_street", "shipping_city", "shipping_address_lines")
+    ):
+        ship_block_lines = _split_address_lines({
+            "street": invoice_meta.get("shipping_street"),
+            "city": invoice_meta.get("shipping_city"),
+            "state": invoice_meta.get("shipping_state"),
+            "country": invoice_meta.get("shipping_country"),
+            "postal": invoice_meta.get("shipping_postal"),
+            "address_lines": invoice_meta.get("shipping_address_lines"),
+        })
+    ship_block_lines = ship_block_lines or buyer_address_lines
+    if ship_block_lines:
+        buyer_tags += (
+            '\n<BASICBUYERADDRESS.LIST TYPE="String">\n'
+            + "".join(
+                f"<BASICBUYERADDRESS>{escape(line)}</BASICBUYERADDRESS>\n"
+                for line in ship_block_lines
+            )
+            + "</BASICBUYERADDRESS.LIST>"
+        )
     if buyer_state:
         buyer_tags += f"\n<STATENAME>{buyer_state}</STATENAME>"
     if buyer_country:
