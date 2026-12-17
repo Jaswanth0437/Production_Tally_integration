@@ -814,25 +814,41 @@ def _normalize_line_item(line_item):
 
 def _apply_cash_discount(line_items, cash_discount_percent):
 
-    """Take the quote's cash discount off every line, with no Disc % shown in
-    Tally: the line carries the net amount and the net rate per Nos. Same order
-    as the quote: discount first, then GST on the net."""
+    """Show the quote's cash discount as a Disc % on every line.
+
+    The line keeps its rate; Tally prints the Disc % and the amount is
+    qty x rate x (1 - Disc %). When the line already carries a Quote Discount %
+    the two are combined into one Disc % (Tally has a single column). A line
+    with no rate to show a Disc % against falls back to a net amount.
+    Same order as the quote: discount first, then GST on the net.
+    """
 
     cash = float(cash_discount_percent or 0)
     if cash <= 0:
         return line_items
 
-    net = []
+    result = []
     for item in line_items:
         item = {**item}
         quantity = float(item.get("quantity") or 0)
-        total = round(float(item.get("total_price") or 0) * (1 - cash / 100), 2)
-        item["total_price"] = total
-        if quantity:
-            item["unit_price"] = round(total / quantity, 2)
-        item.pop("discount_percent", None)
-        net.append(item)
-    return net
+        unit_price = float(item.get("unit_price") or 0)
+        existing = float(item.get("discount_percent") or 0)
+        if quantity and unit_price:
+            combined = round(
+                (1 - (1 - existing / 100) * (1 - cash / 100)) * 100, 2
+            )
+            item["discount_percent"] = combined
+            item["total_price"] = round(
+                quantity * unit_price * (1 - combined / 100), 2
+            )
+        else:
+            total = round(float(item.get("total_price") or 0) * (1 - cash / 100), 2)
+            item["total_price"] = total
+            if quantity:
+                item["unit_price"] = round(total / quantity, 2)
+            item.pop("discount_percent", None)
+        result.append(item)
+    return result
 
 
 def _apply_discount_to_line_items(line_items, discount_percent, cash_discount_percent=0):
