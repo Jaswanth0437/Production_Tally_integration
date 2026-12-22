@@ -2741,10 +2741,16 @@ def create_sales_voucher(
 </ALLINVENTORYENTRIES.LIST>
 """
 
+    # Each stock line is written to Tally rounded to the paisa, so the taxable
+    # amount, the tax and the round-off must come from those same rounded line
+    # amounts. Using the unrounded sum can leave the voucher one paisa out of
+    # balance (Tally then rejects it) when line totals carry 3 decimals.
+    line_amounts_2dp = [
+        float(_tally_amount(item["total_price"])) for item in normalized_items
+    ]
+
     if normalized_items:
-        amount_str = _tally_amount(
-            sum(float(item["total_price"]) for item in normalized_items)
-        )
+        amount_str = _tally_amount(sum(line_amounts_2dp))
     else:
         amount_str = _tally_amount(amount)
 
@@ -2755,7 +2761,7 @@ def create_sales_voucher(
         and bool(normalized_items)
     )
 
-    line_amounts = [item["total_price"] for item in normalized_items] or None
+    line_amounts = line_amounts_2dp or None
 
     if invoice_view:
         tax_ledger_entries, party_total = _build_tax_ledger_entries(
